@@ -82,16 +82,17 @@ on:
       molecule_secret_scenarios:
         description: >-
           JSON list of scenarios (same format as molecule_lock_scenarios) whose Molecule
-          step receives op_service_account_token and galaxy_server_token; "*" means all
+          step receives op_service_account_token and galaxy_server_token; "*" means all.
+          The default gives no scenario the secrets
         required: false
-        default: '["*"]'
+        default: '[]'
         type: string
       galaxy_token_servers:
         description: >-
           Space-separated Galaxy server names from the Ansible config whose
           ANSIBLE_GALAXY_SERVER_<NAME>_TOKEN is set to galaxy_server_token
         required: false
-        default: 'published rh_certified community staging'
+        default: 'published'
         type: string
       molecule_base_config:
         description: 'Repository-relative path of a Molecule base config, passed as molecule --base-config'
@@ -1083,11 +1084,23 @@ jobs:
           MOLECULE_LOCK_SCENARIOS: ${{ inputs.molecule_lock_scenarios }}
           MOLECULE_SECRET_SCENARIOS: ${{ inputs.molecule_secret_scenarios }}
           GALAXY_TOKEN_SERVERS: ${{ inputs.galaxy_token_servers }}
+          # Only whether the secrets are set, never their values.
+          OP_TOKEN_PASSED: ${{ secrets.op_service_account_token != '' }}
+          GALAXY_TOKEN_PASSED: ${{ secrets.galaxy_server_token != '' }}
         run: |
           set -euo pipefail
           if ! jq -e 'type == "array" and all(.[]; type == "string")' <<< "${MOLECULE_SECRET_SCENARIOS:-[]}" > /dev/null 2>&1; then
             echo '::error::molecule_secret_scenarios must be a JSON list of scenario names or "*", e.g. ["certificate/create"]'
             exit 1
+          fi
+          # The default changed from ["*"] to []: make a caller that still passes
+          # the secrets without listing scenarios visible instead of silent.
+          passed=()
+          if [[ "${OP_TOKEN_PASSED:-}" == true ]]; then passed+=(op_service_account_token); fi
+          if [[ "${GALAXY_TOKEN_PASSED:-}" == true ]]; then passed+=(galaxy_server_token); fi
+          if (( ${#passed[@]} > 0 )) && jq -e 'length == 0' <<< "${MOLECULE_SECRET_SCENARIOS:-[]}" > /dev/null; then
+            echo "::warning::molecule_secret_scenarios is empty, so no Molecule scenario receives the passed ${passed[*]}." \
+              "List the scenarios that need them in molecule_secret_scenarios ('[\"*\"]' for all)."
           fi
           for server in $GALAXY_TOKEN_SERVERS; do
             if [[ ! "$server" =~ ^[a-z0-9_]+$ ]]; then
