@@ -100,6 +100,15 @@ else
 fi
 plan "$work/plan.log" MOLECULE_SECRET_SCENARIOS='[]' && [[ "$(plan_ids unlocked)" == "r1/other:false" ]] \
   && echo "ok   plan: [] gives no scenario the secrets" || fail "plan: []: [$(plan_ids unlocked)]"
+plan "$work/plan.log" MOLECULE_SECRET_SCENARIOS='[]' OP_TOKEN_PASSED=false GALAXY_TOKEN_PASSED=true \
+  && grep -q '^::warning::molecule_secret_scenarios is empty, so no Molecule scenario receives the passed galaxy_server_token\.' "$work/plan.log" \
+  && echo "ok   plan: a secret passed with [] warns" || { fail "plan: secret with []: no warning"; cat "$work/plan.log"; }
+for list_passed in '[] false' '["r2/s1"] true'; do
+  read -r list passed <<< "$list_passed"
+  plan "$work/plan.log" MOLECULE_SECRET_SCENARIOS="$list" OP_TOKEN_PASSED="$passed" GALAXY_TOKEN_PASSED="$passed" \
+    && ! grep -q '::warning::' "$work/plan.log" \
+    && echo "ok   plan: $list with secrets passed=$passed does not warn" || { fail "plan: $list passed=$passed warns"; cat "$work/plan.log"; }
+done
 for bad in 'MOLECULE_SECRET_SCENARIOS={"r1": "default"}' 'GALAXY_TOKEN_SERVERS=published,community' 'GALAXY_TOKEN_SERVERS=Published'; do
   if plan "$work/plan.log" "$bad"; then
     fail "plan: $bad: expected a failure"
