@@ -94,7 +94,7 @@ Secrets in Molecule jobs:
 - Set `molecule_secret_scenarios` to the scenarios that need the secrets, and pass the secrets only on the events that need them (e.g. `${{ github.event_name != 'pull_request' && secrets.OP_SERVICE_ACCOUNT_TOKEN || '' }}`).
 - Secrets are only in the environment of the Molecule step, never in `GITHUB_ENV` or on a command line.
 
-Migrating to the new secret defaults (breaking change, next major version):
+Migrating to the new secret defaults (breaking change in v2.0.0):
 
 - Earlier versions gave every scenario both secrets (`molecule_secret_scenarios: '["*"]'`) and set the Galaxy token for `published rh_certified community staging`. Now no scenario receives them unless it is listed, and the token is set for `published` only. A caller that passes the secrets without setting the inputs sees a warning from `discover`, and its scenarios run without the secrets (onepassword lookups and private Galaxy downloads then fail).
 - List the scenarios that need the secrets in `molecule_secret_scenarios`, and the servers the token belongs to in `galaxy_token_servers`.
@@ -311,7 +311,7 @@ Outputs:
 - `image_ref`: `<registry>/<namespace>/<image>@<digest>`; empty when `push: false`
 - `secret_scan_rules`: space-separated betterleaks rule IDs that the secret scan found (set even though `build` fails); empty when it found nothing
 
-Example:
+Example (see "How to use" for `<full-sha>`):
 
 ```yaml
 name: image
@@ -328,7 +328,7 @@ jobs:
             contents: read
             id-token: write       # provenance
             attestations: write   # provenance
-        uses: your-org/github-action-workflows/.github/workflows/container-image.yml@main
+        uses: vbc-it/github-action-workflows/.github/workflows/container-image.yml@<full-sha> # v2.0.0
         # REGISTRY_PASSWORD, COSIGN_PRIVATE_KEY and COSIGN_PASSWORD are
         # environment secrets of the protected environment "registry",
         # AAP_USERNAME and AAP_PASSWORD of "aap"; they take precedence over
@@ -364,6 +364,29 @@ The self-test builds `tests/container_image` without pushing: it passes a build 
 
 ## How to use
 
+Pin a release by the full commit SHA of its tag, with the version as a comment:
+
+```yaml
+uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@<full-sha> # v2.0.0
+```
+
+- In the examples, replace `<full-sha>` with the commit the `v2.0.0` tag points to: run `git rev-parse v2.0.0^{commit}` in a clone of this repository, or copy the commit from the release page. It is only known once the tag exists, so the examples use a placeholder.
+- `@main` is not supported for callers: every merge here would run in your CI at once, without review on your side. Use the SHA rather than the tag name, so the reference fixes exactly the code you reviewed.
+- [CHANGELOG.md](CHANGELOG.md) lists the changes of each release and, for v2.0.0, the breaking changes and migration steps.
+
+Let Dependabot bump these references in your repository. With the `github-actions` ecosystem it updates `uses:` lines of reusable workflows pinned by SHA, including the version comment, and opens a pull request for each new release, so you adopt it through a review. The cooldown waits a week after a release before proposing it. In `.github/dependabot.yml` of the calling repository:
+
+```yaml
+version: 2
+updates:
+    - package-ecosystem: github-actions
+      directory: /
+      schedule:
+          interval: weekly
+      cooldown:
+          default-days: 7
+```
+
 Call the `ansible-collection` workflow from your repository workflow:
 
 ```yaml
@@ -390,7 +413,7 @@ jobs:
             contents: write
             actions: read
             pull-requests: read
-        uses: your-org/github-action-workflows/.github/workflows/ansible-collection.yml@main
+        uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@<full-sha> # v2.0.0
         secrets:
             automationhub_token: ${{ secrets.AUTOMATIONHUB_TOKEN }}
             # Optional: for onepassword lookups and private Galaxy servers in Molecule
