@@ -68,7 +68,8 @@ jobs:
 
   # Unit tests of the changes and discover step scripts, including the cases
   # that must fail discover (which a call of the reusable workflow cannot assert),
-  # of the scenario lock and of the ansible-collection secret scans.
+  # of the scenario lock, of the ansible-collection secret scans and of the
+  # container-image AAP launch.
   discover-logic:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -94,6 +95,11 @@ jobs:
         env:
           PYTHON: tests/ansible_collections/legacy_collection/.venv/bin/python
         run: tests/lock/test_lock.sh
+
+      - name: Run AAP deploy tests
+        env:
+          PYTHON: tests/ansible_collections/legacy_collection/.venv/bin/python
+        run: tests/aap/test_aap_deploy.sh
 
       # Downloads and verifies betterleaks with the workflow's install step.
       - name: Run ansible-collection secret scan tests

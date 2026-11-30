@@ -146,6 +146,13 @@ on:
         required: false
         default: 60
         type: number
+      aap_job_output:
+        description: >-
+          Print the output of the AAP job to the log while it runs. It can contain host names, addresses
+          and values a task does not hide with no_log, and everyone who can read the repository can read the log
+        required: false
+        default: false
+        type: boolean
     secrets:
       build_secrets:
         description: >-
@@ -176,6 +183,12 @@ on:
       image_ref:
         description: 'Pushed image as <registry>/<namespace>/<image>@<digest>; empty when push is false'
         value: ${{ jobs.push.outputs.image_ref }}
+      aap_job_id:
+        description: 'ID of the launched AAP job; empty when no job was launched'
+        value: ${{ jobs.deploy.outputs.aap_job_id }}
+      aap_job_url:
+        description: 'URL of the output of the launched AAP job; empty when no job was launched'
+        value: ${{ jobs.deploy.outputs.aap_job_url }}
       secret_scan_rules:
         description: 'Space-separated betterleaks rule IDs that the source and image scans found; empty when none'
         value: ${{ jobs.build.outputs.secret-scan-rules }}
@@ -921,13 +934,18 @@ jobs:
     environment: ${{ inputs.deploy_environment }}
     timeout-minutes: ${{ inputs.aap_timeout_minutes }}
     permissions: {}
+    outputs:
+      aap_job_id: ${{ steps.launch.outputs.aap_job_id }}
+      aap_job_url: ${{ steps.launch.outputs.aap_job_url }}
     steps:
       - name: Launch AAP job and wait for it
+        id: launch
         env:
           AAP_URL: ${{ inputs.aap_url }}
           AAP_JOB_TEMPLATE: ${{ inputs.aap_job_template }}
           AAP_LAUNCH: ${{ inputs.aap_launch }}
           AAP_IMAGE_VAR: ${{ inputs.aap_image_var }}
+          AAP_JOB_OUTPUT: ${{ inputs.aap_job_output }}
           IMAGE_REF: ${{ needs.push.outputs.image_ref }}
           AAP_USERNAME: ${{ secrets.aap_username }}
           AAP_PASSWORD: ${{ secrets.aap_password }}
@@ -986,13 +1004,50 @@ jobs:
             exit 1
           fi
           job_url="${AAP_URL%/}/execution/jobs/playbook/${job}/output"
+          echo "Launched AAP job ${job}: ${job_url}"
+          echo "::notice title=AAP job ${job}::${job_url}"
           echo "Launched [AAP job ${job}](${job_url})" >> "$GITHUB_STEP_SUMMARY"
+          { echo "aap_job_id=${job}"; echo "aap_job_url=${job_url}"; } >> "$GITHUB_OUTPUT"
           if [[ -n "$AAP_IMAGE_VAR" ]] && jq -e '.ignored_fields.extra_vars? // empty' <<< "$response" > /dev/null; then
             echo "::warning::AAP ignored extra_vars, so the job does not get ${AAP_IMAGE_VAR}." \
               "Enable 'Prompt on launch' for variables in job template ${AAP_JOB_TEMPLATE}."
           fi
 
+          # Prints the stdout of the job events after counter $shown. AAP stores events
+          # asynchronously, so a lower counter can appear after a higher one: while the job
+          # runs, this stops at a missing counter; "print_output all" prints what is left.
+          # Event text is data: stop-commands keeps a line starting with :: from becoming a
+          # workflow command. A failure here only warns; the job status decides the result.
+          shown=0
+          print_output() {
+            local page out text more token
+            while true; do
+              if ! page=$(aap "${api}/jobs/${job}/job_events/?counter__gt=${shown}&order_by=counter&page_size=100") ||
+                ! out=$(jq -j --argjson shown "$shown" --arg all "${1:-}" '
+                  .next as $next
+                  | reduce .results[] as $e ({shown: $shown, lines: [], gap: false};
+                    if .gap or $e.counter <= .shown then .
+                    elif $all != "" or $e.counter == .shown + 1 then
+                      .shown = $e.counter | .lines += [$e.stdout // "" | select(. != "")]
+                    else .gap = true end)
+                  | "\(.lines | join("\n"))\n\(.shown) \(.gap == false and $next != null and .shown > $shown)"' <<< "$page"); then
+                echo "::warning::Could not read the output of AAP job ${job}."
+                return 0
+              fi
+              read -r shown more <<< "${out##*$'\n'}"
+              text=${out%$'\n'*}
+              if [[ -n "$text" ]]; then
+                token=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+                echo "::stop-commands::${token}"
+                printf '%s\n' "$text"
+                echo "::${token}::"
+              fi
+              [[ "$more" == true ]] || return 0
+            done
+          }
+
           # The job timeout ends the wait for a job that never finishes.
+          poll=${AAP_POLL_SECONDS:-15}
           while true; do
             if ! job_details=$(aap "${api}/jobs/${job}/"); then
               echo "::error::AAP did not return job ${job}: ${job_details}"
@@ -1002,11 +1057,27 @@ jobs:
             status=$(jq -r '.status' <<< "$job_details")
             echo "job ${job}: ${status}"
             case "$status" in
-              successful) exit 0 ;;
-              failed|error|canceled)
-                echo "::error::AAP job ${job} finished as '${status}': ${job_url}"
-                exit 1
-                ;;
+              successful|failed|error|canceled) break ;;
             esac
-            sleep 15
+            [[ "$AAP_JOB_OUTPUT" != true ]] || print_output
+            sleep "$poll"
           done
+
+          if [[ "$AAP_JOB_OUTPUT" == true ]]; then
+            # AAP can still be storing the last events when the job has finished.
+            for _ in 1 2 3 4; do
+              jq -e '.event_processing_finished == false' <<< "$job_details" > /dev/null || break
+              sleep "$poll"
+              details=$(aap "${api}/jobs/${job}/") || break
+              job_details=$details
+            done
+            print_output all
+            if jq -e '.event_processing_finished == false' <<< "$job_details" > /dev/null 2>&1; then
+              echo "::warning::AAP had not stored all events of job ${job}, so its output above may be incomplete: ${job_url}"
+            fi
+          fi
+
+          if [[ "$status" != successful ]]; then
+            echo "::error::AAP job ${job} finished as '${status}': ${job_url}"
+            exit 1
+          fi
