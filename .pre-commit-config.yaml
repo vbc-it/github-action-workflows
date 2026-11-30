@@ -16,6 +16,12 @@ repos:
           - --no-progress
           - --offline
           - --min-severity=low
+  # Scans the staged changes; builds betterleaks from source (pre-commit
+  # downloads a Go toolchain when none is installed).
+  - repo: https://github.com/betterleaks/betterleaks
+    rev: 39d5bdcf34db54e944facac5cf6e8b03db5e2b99  # frozen: v1.10.1
+    hooks:
+      - id: betterleaks
   - repo: https://github.com/ansible/ansible-lint
     rev: b74fb6f73d234bf92672372cb1c10768e4018d16  # frozen: v26.11.0
     hooks:
