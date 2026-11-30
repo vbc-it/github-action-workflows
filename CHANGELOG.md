@@ -8,14 +8,20 @@ referenced as `#N` in this repository.
 Callers pin a release by the full commit SHA of its tag, with the version as a comment:
 
 ```yaml
-uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@<full-sha> # v2.0.0
+uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@<full-sha> # v2.1.0
 ```
 
-`<full-sha>` is the commit the tag points to (`git rev-parse v2.0.0^{commit}`, or the
+`<full-sha>` is the commit the tag points to (`git rev-parse v2.1.0^{commit}`, or the
 commit shown on the release page), not the SHA of `main` before the release commit.
 `@main` is not supported for callers.
 
 ## [Unreleased]
+
+## [v2.1.0] - 2026-11-30
+
+`container-image` no longer fails callers on example credentials in their base image (#60)
+and links the AAP job it launches, optionally with its output (#62). No migration:
+callers only move their pin.
 
 ### Added
 
@@ -353,7 +359,8 @@ Environments need no token permission.
 - Publishing to a private Automation Hub on tag runs, with tag and `galaxy.yml` version
   validation (#10).
 
-[Unreleased]: https://github.com/vbc-it/github-action-workflows/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/vbc-it/github-action-workflows/compare/v2.1.0...HEAD
+[v2.1.0]: https://github.com/vbc-it/github-action-workflows/compare/v2.0.0...v2.1.0
 [v2.0.0]: https://github.com/vbc-it/github-action-workflows/compare/v1.1.0...v2.0.0
 [v1.1.0]: https://github.com/vbc-it/github-action-workflows/compare/v1.0.0...v1.1.0
 [v1.0.0]: https://github.com/vbc-it/github-action-workflows/releases/tag/v1.0.0

@@ -332,7 +332,7 @@ jobs:
             contents: read
             id-token: write       # provenance
             attestations: write   # provenance
-        uses: vbc-it/github-action-workflows/.github/workflows/container-image.yml@<full-sha> # v2.0.0
+        uses: vbc-it/github-action-workflows/.github/workflows/container-image.yml@<full-sha> # v2.1.0
         # REGISTRY_PASSWORD, COSIGN_PRIVATE_KEY and COSIGN_PASSWORD are
         # environment secrets of the protected environment "registry",
         # AAP_USERNAME and AAP_PASSWORD of "aap"; they take precedence over
@@ -371,10 +371,10 @@ The self-test builds `tests/container_image` without pushing: it passes a build 
 Pin a release by the full commit SHA of its tag, with the version as a comment:
 
 ```yaml
-uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@<full-sha> # v2.0.0
+uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@<full-sha> # v2.1.0
 ```
 
-- In the examples, replace `<full-sha>` with the commit the `v2.0.0` tag points to: run `git rev-parse v2.0.0^{commit}` in a clone of this repository, or copy the commit from the release page. It is only known once the tag exists, so the examples use a placeholder.
+- In the examples, replace `<full-sha>` with the commit the `v2.1.0` tag points to: run `git rev-parse v2.1.0^{commit}` in a clone of this repository, or copy the commit from the release page. It is only known once the tag exists, so the examples use a placeholder.
 - `@main` is not supported for callers: every merge here would run in your CI at once, without review on your side. Use the SHA rather than the tag name, so the reference fixes exactly the code you reviewed.
 - [CHANGELOG.md](CHANGELOG.md) lists the changes of each release and, for v2.0.0, the breaking changes and migration steps.
 
@@ -417,7 +417,7 @@ jobs:
             contents: write
             actions: read
             pull-requests: read
-        uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@<full-sha> # v2.0.0
+        uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@<full-sha> # v2.1.0
         secrets:
             automationhub_token: ${{ secrets.AUTOMATIONHUB_TOKEN }}
             # Optional: for onepassword lookups and private Galaxy servers in Molecule
