@@ -226,6 +226,59 @@ commits "push: the repository's .gitleaks.toml is used" pass \
 grep -q "Using the repository's .gitleaks.toml" "$work/log" || fail "push: config file is named"
 rm "$g/.gitleaks.toml"
 
+# Pull requests cannot allowlist their own leak: config and ignore files come
+# from the base commit, inline allow comments are not honoured.
+p="$work/pr-repo"
+git_repo "$p"
+p0=$(commit "$p" README.md "fixture")
+git -C "$p" update-ref refs/remotes/origin/main "$p0"
+pr() { # pr <case> <pass|leak> <base> <head> [VAR=value ...]
+  local name=$1 want=$2 base=$3 head=$4
+  shift 4
+  git -C "$p" checkout -q --detach "$head"
+  event pr-own "{\"pull_request\": {\"base\": {\"sha\": \"$base\"}, \"head\": {\"sha\": \"$head\"}}}"
+  rc=0
+  run_step commits.sh "$p" "$work/log" GITHUB_WORKSPACE="$p" GITHUB_SHA="$head" GITHUB_EVENT_NAME=pull_request \
+    GITHUB_EVENT_PATH="$work/pr-own.json" GITHUB_REF_TYPE=branch GITHUB_REF_NAME=1/merge "$@" || rc=$?
+  expect "$name" "$want" "$work/log"
+  git -C "$p" checkout -q -f "$head"
+}
+git -C "$p" checkout -q -b own "$p0"
+l1=$(commit "$p" roles/a/vars/main.yml "token: $token")
+l2=$(commit "$p" .betterleaksignore "$l1:roles/a/vars/main.yml:$rule:1")
+pr "pull_request: an ignore entry added by the PR itself does not apply" leak "$p0" "$l2"
+[[ -z "$(git -C "$p" status --porcelain)" ]] || fail "pull_request: the scan leaves the checkout unchanged"
+grep -q 'takes effect only after merge' "$work/log" || fail "pull_request: a changed ignore file is pointed out"
+l3=$(commit "$p" .gitleaks.toml "$empty_config")
+pr "pull_request: a config added by the PR itself does not apply" leak "$p0" "$l3"
+
+git -C "$p" checkout -q -b inline "$p0"
+i1=$(commit "$p" roles/a/vars/main.yml "token: $token # betterleaks:allow")
+pr "pull_request: an inline betterleaks:allow comment does not apply" leak "$p0" "$i1"
+git -C "$p" update-ref refs/remotes/origin/inline "$i1"
+event inline-push "{\"before\": \"$p0\", \"after\": \"$i1\"}"
+rc=0
+run_step commits.sh "$p" "$work/log" GITHUB_WORKSPACE="$p" GITHUB_EVENT_NAME=push GITHUB_EVENT_PATH="$work/inline-push.json" \
+  GITHUB_REF_TYPE=branch GITHUB_REF_NAME=inline || rc=$?
+expect "push: an inline betterleaks:allow comment does not apply either" leak "$work/log"
+
+# An ignore entry already in the base (e.g. copied from an earlier run) applies:
+# the leak commit is on a side branch the PR merges.
+git -C "$p" checkout -q -b side "$p0"
+s1=$(commit "$p" roles/b/vars/main.yml "token: $token")
+git -C "$p" checkout -q main
+b1=$(commit "$p" .betterleaksignore "$s1:roles/b/vars/main.yml:$rule:1")
+git -C "$p" update-ref refs/remotes/origin/main "$b1"
+git -C "$p" checkout -q -b merge "$b1"
+git -C "$p" merge -q --no-edit side
+m1=$(git -C "$p" rev-parse HEAD)
+pr "pull_request: an ignore entry in the base applies" pass "$b1" "$m1"
+b2=$(commit "$p" .gitleaks.toml "$empty_config")
+git -C "$p" checkout -q -b leak2 "$b2"
+s2=$(commit "$p" roles/c/vars/main.yml "token: $token")
+pr "pull_request: a config in the base applies" pass "$b2" "$s2"
+grep -q "Using the repository's .gitleaks.toml" "$work/log" || fail "pull_request: base config is named"
+
 # workflow_dispatch and schedule: the files of the commit.
 git -C "$g" checkout -q main
 commits "workflow_dispatch: the files of a clean commit pass" pass GITHUB_EVENT_NAME=workflow_dispatch GITHUB_EVENT_PATH=/dev/null
@@ -245,6 +298,10 @@ tarball ns-clean-1.0.0 "not a secret"
 rc=0
 run_step tarball.sh "$g" "$work/log" GITHUB_WORKSPACE="$g" TARBALL="$work/ns-clean-1.0.0.tar.gz" || rc=$?
 expect "tarball: a clean collection passes" pass "$work/log"
+tarball ns-allow-1.0.0 "$token # gitleaks:allow"
+rc=0
+run_step tarball.sh "$g" "$work/log" GITHUB_WORKSPACE="$g" TARBALL="$work/ns-allow-1.0.0.tar.gz" || rc=$?
+expect "tarball: an inline gitleaks:allow comment does not apply" leak "$work/log"
 tarball ns-leak-1.0.0 "$token"
 rc=0
 run_step tarball.sh "$g" "$work/log" GITHUB_WORKSPACE="$g" TARBALL="$work/ns-leak-1.0.0.tar.gz" || rc=$?
