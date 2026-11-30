@@ -164,3 +164,35 @@ jobs:
     secrets:
       # Checked by the fixture Dockerfile; not a real secret.
       build_secrets: fixture_secret=fixture-value
+
+  # Negative test of the image secret scan: the fixture writes a fake 1Password
+  # service account token into the image, so the build job of this call must
+  # fail. Its failure is expected (and marks the run as failed, since a job
+  # that calls a reusable workflow cannot use continue-on-error);
+  # container-image-leak-check passes only if the scan failed the build.
+  container-image-leak:
+    uses: ./.github/workflows/container-image.yml
+    with:
+      platform: ubuntu-latest
+      image: container-image-leak-fixture
+      context: tests/container_image_leak
+      dockerfile: tests/container_image_leak/Dockerfile
+
+  container-image-leak-check:
+    needs: container-image-leak
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      # The container-image job scans the same commits and passes, so the
+      # finding comes from the image.
+      - name: Expect the image scan to have found the fake token
+        env:
+          RESULT: ${{ needs.container-image-leak.result }}
+          RULES: ${{ needs.container-image-leak.outputs.secret_scan_rules }}
+        run: |
+          if [[ "$RESULT" != "failure" || " ${RULES} " != *" 1password-service-account-token "* ]]; then
+            echo "Expected the leak fixture to fail its secret scan with 1password-service-account-token, got result '${RESULT}' and rules '${RULES}'." >&2
+            exit 1
+          fi
+          echo "The image scan failed the build of the leak fixture as expected."

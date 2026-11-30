@@ -75,6 +75,14 @@ on:
         required: false
         default: false
         type: boolean
+      secret_scan:
+        description: >-
+          Scan the commits of the build and the built image (layers, image config and SBOM) for
+          leaked secrets with betterleaks before anything is uploaded or pushed; a finding fails the
+          build. Honours .betterleaks.toml and .betterleaksignore in the repository root
+        required: false
+        default: true
+        type: boolean
       platform:
         description: 'Runner to build on; it needs docker, skopeo and tar'
         required: false
@@ -158,6 +166,9 @@ on:
       image_ref:
         description: 'Pushed image as <registry>/<namespace>/<image>@<digest>; empty when push is false'
         value: ${{ jobs.push.outputs.image_ref }}
+      secret_scan_rules:
+        description: 'Space-separated betterleaks rule IDs that the source and image scans found; empty when none'
+        value: ${{ jobs.build.outputs.secret-scan-rules }}
 
 jobs:
 
@@ -172,10 +183,47 @@ jobs:
       digest: ${{ steps.export.outputs.digest }}
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       sbom-artifact-id: ${{ steps.upload-sbom.outputs.artifact-id }}
+      # The image scan only runs when the source scan found nothing.
+      secret-scan-rules: ${{ steps.source-scan.outputs.rules || steps.image-scan.outputs.rules }}
     steps:
+      # The source scan covers the commits that this build adds: those of the
+      # pull request, or those of a branch push. Other builds (tags, workflow_dispatch,
+      # schedule, an explicit ref) scan the files of the checked-out commit instead.
+      # Only the commits to scan are fetched, plus one below them.
+      - name: Choose what the source scan covers
+        id: scan-scope
+        env:
+          SECRET_SCAN: ${{ inputs.secret_scan }}
+          BUILD_REF: ${{ inputs.ref }}
+        run: |
+          depth=1
+          scope=tree
+          if [[ "$SECRET_SCAN" == "true" && -z "$BUILD_REF" ]]; then
+            case "$GITHUB_EVENT_NAME" in
+              pull_request)
+                # HEAD is the merge commit; its second parent is the head of the pull request.
+                commits=$(jq -r '.pull_request.commits // 0' "$GITHUB_EVENT_PATH")
+                if [[ "$commits" =~ ^[0-9]+$ && "$commits" -gt 0 ]]; then
+                  depth=$((commits + 2))
+                  scope=pull_request
+                fi
+                ;;
+              push)
+                commits=$(jq -r '.commits // [] | length' "$GITHUB_EVENT_PATH")
+                if [[ "$GITHUB_REF" == refs/heads/* && "$commits" =~ ^[0-9]+$ && "$commits" -gt 0 ]]; then
+                  depth=$((commits + 1))
+                  scope=push
+                fi
+                ;;
+            esac
+          fi
+          echo "fetch-depth=${depth}" >> "$GITHUB_OUTPUT"
+          echo "scope=${scope}" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ inputs.ref }}
+          fetch-depth: ${{ steps.scan-scope.outputs.fetch-depth }}
           persist-credentials: false
 
       # Callers build several images of one run in parallel on runners that can share a docker daemon.
@@ -191,7 +239,104 @@ jobs:
             echo "ARCHIVE_DIR=${RUNNER_TEMP}/image-${build}"
             echo "SBOM_DIR=${RUNNER_TEMP}/sbom-${build}"
             echo "SECRETS_DIR=${RUNNER_TEMP}/build-secrets-${build}"
+            echo "SCAN_DIR=${RUNNER_TEMP}/secret-scan-${build}"
           } >> "$GITHUB_ENV"
+
+      # betterleaks is downloaded from its GitHub release and checked against pinned
+      # checksums (from the release's checksums.txt, whose Sigstore bundle was verified
+      # against the betterleaks release workflow when the checksums were pinned).
+      - name: Install betterleaks
+        if: ${{ inputs.secret_scan }}
+        env:
+          BETTERLEAKS_VERSION: '1.10.1'
+          BETTERLEAKS_SHA256_X64: 'c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e'
+          BETTERLEAKS_SHA256_ARM64: '62a63199f9f61a6b5e5a6f58f048493db20fbc8c770014f4d903a4d97886e1bf'
+        run: |
+          case "$(uname -m)" in
+            x86_64) arch=x64 checksum="$BETTERLEAKS_SHA256_X64" ;;
+            aarch64|arm64) arch=arm64 checksum="$BETTERLEAKS_SHA256_ARM64" ;;
+            *) echo "No pinned betterleaks build for $(uname -m)." >&2; exit 1 ;;
+          esac
+          rm -rf "$SCAN_DIR"
+          mkdir -p "$SCAN_DIR/betterleaks"
+          tarball="$SCAN_DIR/betterleaks/betterleaks.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --output "$tarball" \
+            "https://github.com/betterleaks/betterleaks/releases/download/v${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION}_linux_${arch}.tar.gz"
+          echo "${checksum}  ${tarball}" | sha256sum --check --strict -
+          tar -xzf "$tarball" -C "$SCAN_DIR/betterleaks" betterleaks
+          echo "BETTERLEAKS=${SCAN_DIR}/betterleaks/betterleaks" >> "$GITHUB_ENV"
+
+      # Runs before the build, so no build secret has been written yet (they go to
+      # RUNNER_TEMP, outside the checkout, in any case). Findings are redacted, live
+      # validation stays off, and the summary lists rule, file and line, never a value.
+      # .betterleaks.toml and .betterleaksignore come from the checked-out commit.
+      - name: Scan the source for secrets
+        id: source-scan
+        if: ${{ inputs.secret_scan }}
+        env:
+          SCOPE: ${{ steps.scan-scope.outputs.scope }}
+        run: |
+          report="${SCAN_DIR}/source.json"
+          arguments=(--no-banner --no-color --redact --exit-code 99
+            --report-format json --report-path "$report"
+            --gitleaks-ignore-path "$GITHUB_WORKSPACE")
+          for config in .betterleaks.toml .gitleaks.toml; do
+            if [[ -f "$config" ]]; then
+              arguments+=(--config "$config")
+              break
+            fi
+          done
+
+          # Commits at the fetch depth have no parents here; their whole tree would
+          # look added, so they are left out.
+          shallow=$(git rev-parse --git-path shallow)
+          boundaries=""
+          if [[ -f "$shallow" ]]; then
+            boundaries=$(tr '\n' ' ' < "$shallow")
+          fi
+          if [[ "$SCOPE" == "pull_request" && "$(git rev-list --parents -n 1 HEAD | wc -w)" -ne 3 ]]; then
+            echo "HEAD is not the merge commit of the pull request; scanning its files instead." >&2
+            SCOPE=tree
+          fi
+          case "$SCOPE" in
+            pull_request) what="the commits of the pull request" ;;
+            push) what="the pushed commits" ;;
+            *) what="the files of $(git rev-parse --short HEAD)" ;;
+          esac
+
+          status=0
+          case "$SCOPE" in
+            pull_request)
+              "$BETTERLEAKS" git . "${arguments[@]}" \
+                --log-opts "--diff-filter=tuxdb HEAD^2 --not HEAD^1 ${boundaries}" || status=$?
+              ;;
+            push)
+              "$BETTERLEAKS" git . "${arguments[@]}" --log-opts "--diff-filter=tuxdb HEAD --not ${boundaries}" || status=$?
+              ;;
+            *)
+              "$BETTERLEAKS" dir . "${arguments[@]}" || status=$?
+              ;;
+          esac
+          if [[ "$status" -ne 0 && "$status" -ne 99 ]]; then
+            echo "betterleaks failed with exit code ${status}." >&2
+            exit 1
+          fi
+
+          count=$(jq 'length' "$report")
+          echo "rules=$(jq -r '[.[].RuleID] | unique | join(" ")' "$report")" >> "$GITHUB_OUTPUT"
+          if [[ "$count" -eq 0 ]]; then
+            echo "Secret scan of ${what}: no findings" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "### Secret scan of ${what}: ${count} finding(s)"
+            echo
+            echo "| Rule | File | Line | Commit |"
+            echo "|---|---|---|---|"
+            jq -r '.[] | "| \(.RuleID) | \(.File | gsub("[`|\\n]"; "?")) | \(.StartLine) | \(.Commit // "" | .[0:12]) |"' "$report"
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.[] | "::error::Secret (\(.RuleID)) in \(.File) line \(.StartLine) \(.Commit // "" | .[0:12])"' "$report"
+          exit 1
 
       - name: Build image
         env:
@@ -247,9 +392,11 @@ jobs:
 
       # The manifest digest is fixed here: the push job copies the archive with
       # --preserve-digests and fails if the registry ends up with another digest.
+      # Also exported for the secret scan without push, so that pull requests scan
+      # the same archive bytes that a push would upload.
       - name: Export image as OCI archive
         id: export
-        if: ${{ inputs.push || inputs.sbom }}
+        if: ${{ inputs.push || inputs.sbom || inputs.secret_scan }}
         run: |
           # Export by the content-addressed image ID: another job on a shared docker daemon can retag LOCAL_IMAGE.
           image_id=$(cat "$IMAGE_ID_FILE")
@@ -268,18 +415,6 @@ jobs:
           fi
           echo "Built image ID \`${image_id}\`, manifest digest \`${digest}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
-
-      - name: Upload image archive
-        id: upload
-        if: ${{ inputs.push }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: container-image-${{ env.BUILD_NAME }}
-          path: ${{ env.ARCHIVE_DIR }}/image.tar
-          if-no-files-found: error
-          retention-days: 1
-          # The layers are already compressed.
-          compression-level: 0
 
       # syft is downloaded from its GitHub release and checked against a pinned checksum.
       - name: Generate SBOM
@@ -310,6 +445,102 @@ jobs:
             --output "spdx-json=${SBOM_DIR}/sbom.spdx.json"
           echo "SBOM: $(jq '.packages | length' "${SBOM_DIR}/sbom.spdx.json") packages" >> "$GITHUB_STEP_SUMMARY"
 
+      # Each layer is copied to a .tar, .tar.gz or .tar.zst file and betterleaks reads
+      # inside it as an archive: nothing of the image is unpacked on the runner (no
+      # device files, permissions or links to handle), and files that a later layer
+      # deletes are still found, since they stay in the pushed image. The image
+      # config (environment, labels, build history) and the SBOM are scanned as well.
+      # Runs before any upload, so a leaking image never leaves the runner.
+      - name: Scan the image for secrets
+        id: image-scan
+        if: ${{ inputs.secret_scan }}
+        env:
+          SBOM: ${{ inputs.sbom }}
+        run: |
+          oci="${SCAN_DIR}/oci"
+          target="${SCAN_DIR}/image"
+          report="${SCAN_DIR}/image.json"
+          rm -rf "$oci" "$target"
+          mkdir -p "$oci" "$target"
+          tar -xf "${ARCHIVE_DIR}/image.tar" -C "$oci" --no-same-owner --no-same-permissions
+
+          blob() {
+            if [[ ! "$1" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Unexpected digest '$1' in the image archive." >&2
+              exit 1
+            fi
+            echo "${oci}/blobs/sha256/${1#sha256:}"
+          }
+          manifest=$(blob "$(jq -r 'if (.manifests | length) == 1 then .manifests[0].digest else "" end' "${oci}/index.json")")
+          mv "$(blob "$(jq -r '.config.digest' "$manifest")")" "${target}/config.json"
+          index=0
+          while IFS=$'\t' read -r media_type digest; do
+            index=$((index + 1))
+            case "$media_type" in
+              *.tar) extension=tar ;;
+              *.tar+gzip|*.tar.gzip) extension=tar.gz ;;
+              *.tar+zstd|*.tar.zstd) extension=tar.zst ;;
+              *) echo "Cannot scan layer ${digest} of type ${media_type}." >&2; exit 1 ;;
+            esac
+            mv "$(blob "$digest")" "${target}/layer-${index}.${extension}"
+          done < <(jq -r '.layers[] | [.mediaType, .digest] | @tsv' "$manifest")
+          if [[ "$index" -eq 0 || "$index" -ne "$(jq '.layers | length' "$manifest")" ]]; then
+            echo "Could not read the layers of the image archive." >&2
+            exit 1
+          fi
+          if [[ "$SBOM" == "true" ]]; then
+            cp "${SBOM_DIR}/sbom.spdx.json" "${target}/sbom.spdx.json"
+          fi
+
+          # The generic-* rules flag example and test passwords in almost every base
+          # image and installed package (debconf.conf, openssl.cnf, docs, test suites);
+          # the image scan keeps only the rules for specific token formats.
+          arguments=(--no-banner --no-color --redact --exit-code 99
+            --report-format json --report-path "$report"
+            --disable-rule generic-api-key --disable-rule generic-password --disable-rule generic-username)
+          for config in .betterleaks.toml .gitleaks.toml; do
+            if [[ -f "$config" ]]; then
+              arguments+=(--config "${GITHUB_WORKSPACE}/${config}")
+              break
+            fi
+          done
+          # Paths in the report are relative to the image, e.g. layer-3.tar.gz!etc/app.conf.
+          status=0
+          (cd "$target" && "$BETTERLEAKS" dir . "${arguments[@]}") || status=$?
+          rm -rf "$oci" "$target"
+          if [[ "$status" -ne 0 && "$status" -ne 99 ]]; then
+            echo "betterleaks failed with exit code ${status}." >&2
+            exit 1
+          fi
+
+          count=$(jq 'length' "$report")
+          echo "rules=$(jq -r '[.[].RuleID] | unique | join(" ")' "$report")" >> "$GITHUB_OUTPUT"
+          if [[ "$count" -eq 0 ]]; then
+            echo "Secret scan of the image: no findings" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "### Secret scan of the image: ${count} finding(s)"
+            echo
+            echo "| Rule | File | Line |"
+            echo "|---|---|---|"
+            jq -r '.[] | "| \(.RuleID) | \(.File | gsub("[`|\\n]"; "?")) | \(.StartLine) |"' "$report"
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.[] | "::error::Secret (\(.RuleID)) in the image: \(.File) line \(.StartLine)"' "$report"
+          exit 1
+
+      - name: Upload image archive
+        id: upload
+        if: ${{ inputs.push }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-image-${{ env.BUILD_NAME }}
+          path: ${{ env.ARCHIVE_DIR }}/image.tar
+          if-no-files-found: error
+          retention-days: 1
+          # The layers are already compressed.
+          compression-level: 0
+
       - name: Upload SBOM
         id: upload-sbom
         if: ${{ inputs.sbom }}
@@ -323,7 +554,7 @@ jobs:
         if: ${{ always() }}
         run: |
           docker image rm --force "$LOCAL_IMAGE" || true
-          rm -rf "$IMAGE_ID_FILE" "$ARCHIVE_DIR" "${ARCHIVE_DIR}.digest" "$SBOM_DIR" "$SECRETS_DIR"
+          rm -rf "$IMAGE_ID_FILE" "$ARCHIVE_DIR" "${ARCHIVE_DIR}.digest" "$SBOM_DIR" "$SECRETS_DIR" "$SCAN_DIR"
 
   # Runs no code from the calling repository: it only copies the archive that
   # build produced. The environment holds the registry password and is where

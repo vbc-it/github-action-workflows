@@ -113,7 +113,7 @@ Caching:
 
 Builds one container image from a Dockerfile with `docker build --pull`, pushes it with `skopeo` and can launch an AAP job template afterwards. Three jobs keep the code of the calling repository away from the credentials:
 
-- `build` runs on `platform` with `contents: read` and no secrets except `build_secrets`. It builds the image and, when `push: true`, exports it by the image ID that `docker build --iidfile` wrote (not by its local tag, which another job on the same daemon could retag) to an OCI archive and uploads it as a workflow artifact (`container-image-<run>-<attempt>-<hash>`, kept for one day). The manifest digest is fixed at this point and passed on as a job output.
+- `build` runs on `platform` with `contents: read` and no secrets except `build_secrets`. With `secret_scan` (default) it scans the source for leaked secrets before the build and the built image before anything is uploaded (see below). It builds the image and, when `push: true`, exports it by the image ID that `docker build --iidfile` wrote (not by its local tag, which another job on the same daemon could retag) to an OCI archive and uploads it as a workflow artifact (`container-image-<run>-<attempt>-<hash>`, kept for one day). The manifest digest is fixed at this point and passed on as a job output.
 - `push` runs on `push_runner` in the `push_environment` environment, only when `push: true`. It checks out nothing and runs no code from the repository: it downloads the archive by artifact ID, checks that its manifest digest is the one `build` reported, logs in and copies it with `skopeo copy --preserve-digests`. The first tag is pushed from the archive and every further tag is copied from that manifest digest in the registry; the job fails if a tag ends up with another digest. The digest is written to the job summary and returned as the `digest` and `image_ref` outputs. With `sign` and `provenance` it then signs and attests that digest (see below).
 - `deploy` runs on `push_runner` in the `deploy_environment` environment, only after a push and only when `aap_job_template` is set. It launches the template with `aap_launch` as request body, with the pushed image by digest added to `extra_vars` (see `aap_image_var`), and fails unless the AAP job ends as `successful`. curl reads the AAP credentials as a config from a pipe, so they never appear in process arguments on the runner host.
 
@@ -141,6 +141,26 @@ Build secrets and base images:
   ```
 
   Base images from a private registry need a `registries` entry with credentials in the same file.
+
+Secret scan (`secret_scan`, on by default):
+
+- `build` scans for leaked secrets with [betterleaks](https://github.com/betterleaks/betterleaks) (`1.10.1`, downloaded from its GitHub release and checked against pinned SHA-256 checksums from the release's `checksums.txt`, whose Sigstore signature by the betterleaks release workflow was verified when they were pinned). A finding fails `build`, so nothing is uploaded, pushed, signed or deployed. Every scan uses `--redact` and no live validation of found tokens; the job summary lists the rule, file, line and commit of each finding, never the value.
+- Source: before the build, so before any build secret is written (build secret files live under `$RUNNER_TEMP`, outside the checkout). It scans the commits that the build adds: on `pull_request` the commits of the pull request (the second parent of the merge commit, excluding the base branch), on a branch `push` the pushed commits. For this, `build` fetches only those commits plus one (`fetch-depth`) instead of the default single commit. Other builds (tags, `workflow_dispatch`, `schedule`, `pull_request_target`, or any run with `ref`) scan the files of the checked-out commit instead. The full history is not scanned: it is slow and would fail every build for a secret that was already removed and rotated. Merge commits are not scanned on their own (the commits they merge are).
+- Image: after the build, the image is exported as an OCI archive (also with `push: false`, so pull requests scan the same bytes a push would upload). Every layer is scanned as a tarball, without unpacking it on the runner, so files that a later layer deletes are still found (they are still in the pushed image). The image config (environment variables, labels, build history) and, with `sbom: true`, the SBOM are scanned too. The rules `generic-api-key`, `generic-password` and `generic-username` are left out of the image scan: they report example and test passwords in almost every base image and installed package (e.g. `etc/debconf.conf`, `etc/ssl/openssl.cnf`, documentation and test suites). All rules for specific token formats remain.
+- False positives: add a `.betterleaks.toml` (or `.gitleaks.toml`) to the root of the calling repository; both scans use it. Start it with `useDefault`, or it replaces all built-in rules, and add `[[allowlists]]`, which are added to the built-in ones (a top-level `filter` or `prefilter` would replace the built-in one instead):
+
+  ```toml
+  [extend]
+  useDefault = true
+
+  [[allowlists]]
+  description = "Test fixtures with fake keys"
+  # In the image, paths are relative to the image root, without a leading slash.
+  paths = ['''(?:^|/)tests/fixtures/''', '''(?:^|/)usr/share/doc/example-app/''']
+  ```
+
+  For a single finding in the source, add its fingerprint (`<commit>:<file>:<rule>:<line>`, or `<file>:<rule>:<line>` for file scans, from a local `betterleaks git --redact` or `betterleaks dir --redact` run) to `.betterleaksignore`, or mark the line with a `betterleaks:allow` comment. `.betterleaksignore` applies to the source scan only; image paths contain the layer number, so use `[[allowlists]]` for the image. The scan reads both files from the commit it builds, so a pull request can change them: protect them with a `CODEOWNERS` entry.
+- `secret_scan: false` turns both scans off (and the image export, unless `push` or `sbom` need it).
 
 Provenance, SBOM and signing (all off by default):
 
@@ -209,6 +229,7 @@ Requirements:
 - `platform` needs `docker` (with BuildKit) and `skopeo`; `push_runner` needs `skopeo`, `curl` and `jq`. skopeo must support `--digestfile`, `--preserve-digests` and the `docker-daemon:` transport by image ID (tested with 1.25.2). `quay.vbc.ac.at` and `tower.vbc.ac.at` need a self-hosted runner.
 - Point `push_runner` at runners you trust with the registry and AAP credentials, ideally dedicated and ephemeral ones that do not run builds: a runner that also builds images or runs tests can be tampered with by code from any branch.
 - With `sbom: true`, `platform` also needs `curl`, `tar`, `sha256sum` and `jq`, and must reach `github.com` to download syft.
+- With `secret_scan: true` (the default), `platform` needs `git` (so that `actions/checkout` creates a repository, not a plain download), `curl`, `tar`, `sha256sum` and `jq`, and must reach `github.com` to download betterleaks.
 
 Minimum caller permissions:
 
@@ -237,6 +258,7 @@ Inputs:
 - `push_runner` (string, default: `''`): runner for `push` and `deploy`; empty uses `platform`
 - `push_environment` (string, default: `registry`): GitHub environment of the `push` job in the calling repository
 - `deploy_environment` (string, default: `aap`): GitHub environment of the `deploy` job in the calling repository
+- `secret_scan` (boolean, default: `true`): scan the commits of the build and the built image (layers, config, SBOM) for leaked secrets with betterleaks; a finding fails `build`
 - `sbom` (boolean, default: `false`): generate an SPDX SBOM with syft and upload it as an artifact; with `sign`, attach it as a signed attestation
 - `sign` (boolean, default: `false`): additionally sign the pushed digest with cosign and the key in `cosign_private_key`, without a transparency log entry
 - `provenance` (boolean, default: `false`): create a GitHub artifact attestation with build provenance for the pushed digest and push it to the registry; the recommended proof that this workflow built the image; needs `id-token: write` and `attestations: write`
@@ -257,6 +279,7 @@ Outputs:
 
 - `digest`: manifest digest of the pushed image, e.g. `sha256:...`; empty when `push: false`
 - `image_ref`: `<registry>/<namespace>/<image>@<digest>`; empty when `push: false`
+- `secret_scan_rules`: space-separated betterleaks rule IDs that the secret scan found (set even though `build` fails); empty when it found nothing
 
 Example:
 
@@ -307,7 +330,7 @@ jobs:
             aap_launch: '{"job_tags": "reload"}'
 ```
 
-The self-test builds `tests/container_image` without pushing: it passes a build secret that the fixture Dockerfile checks, and generates an SBOM.
+The self-test builds `tests/container_image` without pushing: it passes a build secret that the fixture Dockerfile checks, generates an SBOM and runs both secret scans, which must pass. It also builds `tests/container_image_leak`, which writes a fake 1Password service account token (generated at build time, so no token is committed) into the image: that build must fail the image scan, which `container-image-leak-check` asserts. Because of this expected failure (a job that calls a reusable workflow cannot use `continue-on-error`), a test-self run always shows as failed overall; judge it by `container-image-leak-check` and the other jobs instead.
 
 ## How to use
 
