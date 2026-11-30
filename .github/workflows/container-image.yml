@@ -246,6 +246,7 @@ jobs:
       # checksums (from the release's checksums.txt, whose Sigstore bundle was verified
       # against the betterleaks release workflow when the checksums were pinned).
       - name: Install betterleaks
+        id: install-betterleaks
         if: ${{ inputs.secret_scan }}
         env:
           BETTERLEAKS_VERSION: '1.10.1'
@@ -266,10 +267,54 @@ jobs:
           tar -xzf "$tarball" -C "$SCAN_DIR/betterleaks" betterleaks
           echo "BETTERLEAKS=${SCAN_DIR}/betterleaks/betterleaks" >> "$GITHUB_ENV"
 
+      # A pull request must not be able to allowlist its own findings, so on
+      # pull_request the allowlists come from the base commit (the first parent of
+      # the merge commit), not from the pull request. Other runs build a pushed or
+      # chosen ref and read them from the checked-out commit. Inline
+      # betterleaks:allow comments are ignored for the same reason.
+      - name: Collect the secret scan allowlists
+        id: scan-config
+        if: ${{ inputs.secret_scan }}
+        env:
+          BUILD_REF: ${{ inputs.ref }}
+        run: |
+          config_dir="${SCAN_DIR}/config"
+          rm -rf "$config_dir"
+          mkdir -p "$config_dir"
+          source=worktree
+          what="the checked-out commit"
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" && -z "$BUILD_REF" ]]; then
+            if [[ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 3 ]]; then
+              source="$(git rev-parse HEAD^1)"
+              what="the base commit ${source:0:12}"
+            else
+              source=none
+              echo "HEAD is not the merge commit of the pull request; using no allowlists." >&2
+            fi
+          fi
+          read_file() {
+            case "$source" in
+              none) return 1 ;;
+              worktree) [[ -f "$1" && ! -L "$1" ]] && cp -- "$1" "$2" ;;
+              *) git cat-file -e "${source}:$1" 2> /dev/null && git show "${source}:$1" > "$2" ;;
+            esac
+          }
+          for name in .betterleaks.toml .gitleaks.toml; do
+            if read_file "$name" "${config_dir}/config.toml"; then
+              echo "Secret scan config: ${name} from ${what}" >> "$GITHUB_STEP_SUMMARY"
+              break
+            fi
+          done
+          for name in .betterleaksignore .gitleaksignore; do
+            if read_file "$name" "${config_dir}/.betterleaksignore"; then
+              echo "Secret scan ignore file: ${name} from ${what}" >> "$GITHUB_STEP_SUMMARY"
+              break
+            fi
+          done
+
       # Runs before the build, so no build secret has been written yet (they go to
       # RUNNER_TEMP, outside the checkout, in any case). Findings are redacted, live
       # validation stays off, and the summary lists rule, file and line, never a value.
-      # .betterleaks.toml and .betterleaksignore come from the checked-out commit.
       - name: Scan the source for secrets
         id: source-scan
         if: ${{ inputs.secret_scan }}
@@ -277,15 +322,12 @@ jobs:
           SCOPE: ${{ steps.scan-scope.outputs.scope }}
         run: |
           report="${SCAN_DIR}/source.json"
-          arguments=(--no-banner --no-color --redact --exit-code 99
+          arguments=(--no-banner --no-color --redact --exit-code 99 --ignore-gitleaks-allow
             --report-format json --report-path "$report"
-            --gitleaks-ignore-path "$GITHUB_WORKSPACE")
-          for config in .betterleaks.toml .gitleaks.toml; do
-            if [[ -f "$config" ]]; then
-              arguments+=(--config "$config")
-              break
-            fi
-          done
+            --gitleaks-ignore-path "${SCAN_DIR}/config")
+          if [[ -f "${SCAN_DIR}/config/config.toml" ]]; then
+            arguments+=(--config "${SCAN_DIR}/config/config.toml")
+          fi
 
           # Commits at the fetch depth have no parents here; their whole tree would
           # look added, so they are left out.
@@ -295,8 +337,16 @@ jobs:
             boundaries=$(tr '\n' ' ' < "$shallow")
           fi
           if [[ "$SCOPE" == "pull_request" && "$(git rev-list --parents -n 1 HEAD | wc -w)" -ne 3 ]]; then
-            echo "HEAD is not the merge commit of the pull request; scanning its files instead." >&2
-            SCOPE=tree
+            echo "HEAD is not the merge commit of the pull request, so its commits cannot be told apart." >&2
+            exit 1
+          fi
+          # betterleaks reads .betterleaksignore from the root of a scanned repository
+          # in addition to --gitleaks-ignore-path. Commits are scanned through a
+          # directory that only points at the repository, so that only the collected
+          # ignore file applies, not one the pull request adds.
+          if [[ "$SCOPE" != "tree" ]]; then
+            mkdir -p "${SCAN_DIR}/git"
+            echo "gitdir: $(git rev-parse --absolute-git-dir)" > "${SCAN_DIR}/git/.git"
           fi
           case "$SCOPE" in
             pull_request) what="the commits of the pull request" ;;
@@ -307,11 +357,12 @@ jobs:
           status=0
           case "$SCOPE" in
             pull_request)
-              "$BETTERLEAKS" git . "${arguments[@]}" \
+              "$BETTERLEAKS" git "${SCAN_DIR}/git" "${arguments[@]}" \
                 --log-opts "--diff-filter=tuxdb HEAD^2 --not HEAD^1 ${boundaries}" || status=$?
               ;;
             push)
-              "$BETTERLEAKS" git . "${arguments[@]}" --log-opts "--diff-filter=tuxdb HEAD --not ${boundaries}" || status=$?
+              "$BETTERLEAKS" git "${SCAN_DIR}/git" "${arguments[@]}" \
+                --log-opts "--diff-filter=tuxdb HEAD --not ${boundaries}" || status=$?
               ;;
             *)
               "$BETTERLEAKS" dir . "${arguments[@]}" || status=$?
@@ -495,15 +546,14 @@ jobs:
           # The generic-* rules flag example and test passwords in almost every base
           # image and installed package (debconf.conf, openssl.cnf, docs, test suites);
           # the image scan keeps only the rules for specific token formats.
-          arguments=(--no-banner --no-color --redact --exit-code 99
+          arguments=(--no-banner --no-color --redact --exit-code 99 --ignore-gitleaks-allow
             --report-format json --report-path "$report"
             --disable-rule generic-api-key --disable-rule generic-password --disable-rule generic-username)
-          for config in .betterleaks.toml .gitleaks.toml; do
-            if [[ -f "$config" ]]; then
-              arguments+=(--config "${GITHUB_WORKSPACE}/${config}")
-              break
-            fi
-          done
+          # The allowlists collected for the source scan; no ignore file, since the
+          # image paths contain layer numbers.
+          if [[ -f "${SCAN_DIR}/config/config.toml" ]]; then
+            arguments+=(--config "${SCAN_DIR}/config/config.toml")
+          fi
           # Paths in the report are relative to the image, e.g. layer-3.tar.gz!etc/app.conf.
           status=0
           (cd "$target" && "$BETTERLEAKS" dir . "${arguments[@]}") || status=$?
