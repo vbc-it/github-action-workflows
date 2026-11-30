@@ -77,11 +77,21 @@ on:
         type: boolean
       secret_scan:
         description: >-
-          Scan the commits of the build and the built image (layers, image config and SBOM) for
-          leaked secrets with betterleaks before anything is uploaded or pushed; a finding fails the
-          build. Honours .betterleaks.toml and .betterleaksignore in the repository root
+          Scan the commits of the build and the built image (the layers the build adds, image config
+          and SBOM; see image_scan_base_layers) for leaked secrets with betterleaks before anything is
+          uploaded or pushed; a finding fails the build. Honours .betterleaks.toml and
+          .betterleaksignore in the repository root
         required: false
         default: true
+        type: boolean
+      image_scan_base_layers:
+        description: >-
+          With secret_scan, also scan the layers of the base image that the build starts from. By
+          default the image scan leaves out the layers the built image shares with an image the build
+          pulled (matched by layer digest) and scans only the layers the build adds, plus the image
+          config and the SBOM
+        required: false
+        default: false
         type: boolean
       platform:
         description: 'Runner to build on; it needs docker, skopeo and tar'
@@ -236,6 +246,7 @@ jobs:
             echo "BUILD_NAME=${build}"
             echo "LOCAL_IMAGE=localhost/container-image:${build}"
             echo "IMAGE_ID_FILE=${RUNNER_TEMP}/image-id-${build}"
+            echo "BUILD_METADATA_FILE=${RUNNER_TEMP}/build-metadata-${build}.json"
             echo "ARCHIVE_DIR=${RUNNER_TEMP}/image-${build}"
             echo "SBOM_DIR=${RUNNER_TEMP}/sbom-${build}"
             echo "SECRETS_DIR=${RUNNER_TEMP}/build-secrets-${build}"
@@ -396,6 +407,9 @@ jobs:
           BUILD_ARGS: ${{ inputs.build_args }}
           BUILD_SECRETS: ${{ secrets.build_secrets }}
           PUSH: ${{ inputs.push }}
+          SECRET_SCAN: ${{ inputs.secret_scan }}
+          SCAN_BASE_LAYERS: ${{ inputs.image_scan_base_layers }}
+          BUILDX_METADATA_PROVENANCE: min
         run: |
           arguments=()
           # BuildKit mounts each secret only into the RUN steps that ask for it; unlike
@@ -430,6 +444,14 @@ jobs:
               arguments+=(--build-arg "$build_arg")
             fi
           done <<< "$BUILD_ARGS"
+          # The image scan reads the images the build pulled from BuildKit's provenance in
+          # the metadata file. A docker CLI without buildx has no --metadata-file; the image
+          # scan then scans all layers.
+          rm -f "$BUILD_METADATA_FILE"
+          if [[ "$SECRET_SCAN" == "true" && "$SCAN_BASE_LAYERS" != "true" ]] &&
+            [[ "$(docker build --help 2>&1)" == *--metadata-file* ]]; then
+            arguments+=(--metadata-file "$BUILD_METADATA_FILE")
+          fi
 
           docker build --pull \
             --file "$DOCKERFILE" \
@@ -501,12 +523,16 @@ jobs:
       # device files, permissions or links to handle), and files that a later layer
       # deletes are still found, since they stay in the pushed image. The image
       # config (environment, labels, build history) and the SBOM are scanned as well.
+      # Unless image_scan_base_layers, the leading layers that equal (by diff_id) all
+      # layers of an image the build pulled, as BuildKit's provenance records it, are
+      # left out; when that image cannot be resolved, every layer is scanned.
       # Runs before any upload, so a leaking image never leaves the runner.
       - name: Scan the image for secrets
         id: image-scan
         if: ${{ inputs.secret_scan }}
         env:
           SBOM: ${{ inputs.sbom }}
+          SCAN_BASE_LAYERS: ${{ inputs.image_scan_base_layers }}
         run: |
           oci="${SCAN_DIR}/oci"
           target="${SCAN_DIR}/image"
@@ -524,6 +550,68 @@ jobs:
           }
           manifest=$(blob "$(jq -r 'if (.manifests | length) == 1 then .manifests[0].digest else "" end' "${oci}/index.json")")
           mv "$(blob "$(jq -r '.config.digest' "$manifest")")" "${target}/config.json"
+
+          mapfile -t diff_ids < <(jq -r '.rootfs.diff_ids[]?' "${target}/config.json")
+          skip=0
+          materials=()
+          if [[ "$SCAN_BASE_LAYERS" == "true" ]]; then
+            echo "Secret scan of the image: all layers (\`image_scan_base_layers\`)" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "${#diff_ids[@]}" -ne "$(jq '.layers | length' "$manifest")" ]]; then
+            echo "::notice::The layers and the diff_ids of the image differ; all layers are scanned."
+          else
+            if [[ -s "$BUILD_METADATA_FILE" ]]; then
+              mapfile -t materials < <(jq -r '."buildx.build.provenance".materials // [] | .[]
+                | select(.uri | startswith("pkg:docker/")) | [.uri, (.digest.sha256 // "")] | @tsv' "$BUILD_METADATA_FILE")
+            fi
+            if [[ ${#materials[@]} -eq 0 ]]; then
+              echo "::notice::The base image of the build is unknown; all layers are scanned."
+              echo "The base image of the build is unknown; all layers are scanned." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          decode() { printf '%b' "${1//%/\\x}"; }
+          for material in "${materials[@]}"; do
+            IFS=$'\t' read -r uri digest <<< "$material"
+            # pkg:docker/<name>[@<tag>]?digest=sha256:<hex>&platform=<os>%2F<arch>[%2F<variant>]
+            purl=${uri#pkg:docker/}
+            query=""
+            if [[ "$purl" == *\?* ]]; then
+              query=${purl#*\?}
+            fi
+            name=$(decode "${purl%%[@?]*}")
+            platform=""
+            IFS='&' read -ra parameters <<< "$query"
+            for parameter in "${parameters[@]}"; do
+              if [[ "$parameter" == platform=* ]]; then
+                platform=$(decode "${parameter#platform=}")
+              fi
+            done
+            if [[ ! "$name" =~ ^[a-z0-9]([a-z0-9._:/-]*[a-z0-9])?$ || ! "$digest" =~ ^[0-9a-f]{64}$ ||
+              ! "$platform" =~ ^[a-z0-9]+/[a-z0-9_]+(/[a-z0-9]+)?$ ]]; then
+              echo "::warning::Could not read the provenance material ${uri}; its layers are scanned."
+              continue
+            fi
+            IFS=/ read -r os arch variant <<< "$platform"
+            platform_arguments=(--override-os "$os" --override-arch "$arch")
+            if [[ -n "$variant" ]]; then
+              platform_arguments+=(--override-variant "$variant")
+            fi
+            if ! base_config=$(skopeo inspect --config --retry-times 3 "${platform_arguments[@]}" "docker://${name}@sha256:${digest}"); then
+              echo "::warning::Could not read the layers of base image ${name}@sha256:${digest:0:12}; they are scanned."
+              continue
+            fi
+            mapfile -t base_ids < <(jq -r '.rootfs.diff_ids[]?' <<< "$base_config")
+            shared=${#base_ids[@]}
+            if [[ "$shared" -gt "$skip" && "$shared" -le "${#diff_ids[@]}" && "${base_ids[*]}" == "${diff_ids[*]:0:shared}" ]]; then
+              skip=$shared
+              base="${name}@sha256:${digest:0:12}"
+            fi
+          done
+          if [[ "$skip" -gt 0 ]]; then
+            echo "Base image \`${base}\`: ${skip} layer(s) not scanned (set \`image_scan_base_layers: true\` to scan them)" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ ${#materials[@]} -gt 0 ]]; then
+            echo "No layer of the image comes from a pulled image; all layers are scanned." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
           index=0
           while IFS=$'\t' read -r media_type digest; do
             index=$((index + 1))
@@ -533,6 +621,9 @@ jobs:
               *.tar+zstd|*.tar.zstd) extension=tar.zst ;;
               *) echo "Cannot scan layer ${digest} of type ${media_type}." >&2; exit 1 ;;
             esac
+            if [[ "$index" -le "$skip" ]]; then
+              continue
+            fi
             mv "$(blob "$digest")" "${target}/layer-${index}.${extension}"
           done < <(jq -r '.layers[] | [.mediaType, .digest] | @tsv' "$manifest")
           if [[ "$index" -eq 0 || "$index" -ne "$(jq '.layers | length' "$manifest")" ]]; then
@@ -604,7 +695,7 @@ jobs:
         if: ${{ always() }}
         run: |
           docker image rm --force "$LOCAL_IMAGE" || true
-          rm -rf "$IMAGE_ID_FILE" "$ARCHIVE_DIR" "${ARCHIVE_DIR}.digest" "$SBOM_DIR" "$SECRETS_DIR" "$SCAN_DIR"
+          rm -rf "$IMAGE_ID_FILE" "$BUILD_METADATA_FILE" "$ARCHIVE_DIR" "${ARCHIVE_DIR}.digest" "$SBOM_DIR" "$SECRETS_DIR" "$SCAN_DIR"
 
   # Runs no code from the calling repository: it only copies the archive that
   # build produced. The environment holds the registry password and is where
