@@ -49,7 +49,7 @@ archon workflow get <run-id> --json   # outcome succeeded = delivered and verifi
 
 - The run never merges, tags or releases; review and merge stay on GitHub.
 - A ready pull request with outcome `failed` was delivered but its local checks failed. The logs are under the run's artifacts in `local-gate/`.
-- Operator prerequisites: Archon 0.17.1 or later with `archon doctor` green (a provider added with `archon provider add <provider>` and set as default), the GitHub forge plugin (`archon plugin add coleam00/Archon/plugins/forge-github`, then `archon forge check`), and `gh`, `jq`, `curl`, `uv`, `pre-commit` and a bash 4 or later installed. The `preflight` node names anything missing before the first model call.
+- Operator prerequisites: Archon 0.17.1 or later with `archon doctor` green (a provider added with `archon provider add <provider>` and set as default), the GitHub forge plugin (`archon plugin add coleam00/Archon/plugins/forge-github`) with a `GH_TOKEN` that can read and write this repository's pull requests (check it with `archon forge check --data '{"repo":{"host":"github.com","path":"vbc-it/github-action-workflows"},"operations":["pr.view","pr.create"]}'`; a run checks every operation the SDLC pack needs when it starts), and `gh`, `jq`, `curl`, `uv`, `pre-commit` and a bash 4 or later installed. The `preflight` node names anything missing before the first model call.
 - Project policy for triage and review is in `.archon/sdlc/policy/`; SDLC pack settings are in `.archon/packs/sdlc.yaml`.
 - After changing the workflow: `archon validate workflows gaw-ship` and `archon workflow test gaw-ship`.
 
