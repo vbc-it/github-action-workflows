@@ -12,8 +12,9 @@ Runs:
 - Ansible `sanity` tests (default: stable `2.16`, `2.17`, `2.18`; set `sanity_ansible_versions`), run with `ansible-test sanity --docker default` against the newest PyPI release of each `ansible-core` branch
 - Molecule tests for discovered role/scenario combinations
 - `build`: `ansible-galaxy collection build` on every run (`build_collection`), uploaded as the artifact `collection-<namespace>-<name>-<version>`
+- `secret-scan`: a betterleaks scan of the commits new in the pull request or push (`secret_scan`); the collection tarball and the test reports are scanned before they are uploaded or published (see "Secret scanning")
 
-`pre-commit`, `ansible-lint`, `sanity` and `changes` start in parallel once `validate-release` passes; `discover` follows `changes`, so Molecule doesn't wait for lint and sanity. `changes` finds the changeset and selects the roles; `discover` runs `molecule list` for them and plans the Molecule jobs. The `check` job aggregates all of them and gates publishing.
+`pre-commit`, `secret-scan`, `ansible-lint`, `sanity` and `changes` start in parallel once `validate-release` passes; `discover` follows `changes`, so Molecule doesn't wait for lint and sanity. `changes` finds the changeset and selects the roles; `discover` runs `molecule list` for them and plans the Molecule jobs. The `check` job aggregates all of them and gates publishing.
 
 Molecule runs the scenarios of the roles touched by the changeset:
 
@@ -75,6 +76,7 @@ Inputs:
 - `test_reports` (boolean, default: `true`): each Molecule job sets `PYTEST_ADDOPTS=--junit-xml=...` (appended after `molecule_env_file`, so the testinfra verifier writes a report; other verifiers ignore it), uploads the report as `junit-molecule-<role>-<scenario>-...` even when the job fails, and adds a short table to the job summary. Each sanity job uploads `tests/output/junit/` from `ansible-test sanity --junit` as `junit-sanity-<namespace>-<name>-<branch>-...`. Nothing is published as a check run, so no `checks: write` is needed. If a scenario's verifier sets its own `--junit-xml`, the flag that pytest reads last wins
 - `test_all_roles_on_tag` (boolean, default: `true`): tag runs test all roles, like `force_all_roles`. With `false`, tag runs select roles from the changeset like branch pushes, so a release can be published with no Molecule scenario run. Because of that, a tag run with `publish_to_automationhub: true` and `test_all_roles_on_tag: false` (and `force_all_roles: false`, not `workflow_dispatch`) fails in `validate-release` unless `allow_untested_publish` is `true`
 - `allow_untested_publish` (boolean, default: `false`): accept publishing on tag runs that do not test all roles (see `test_all_roles_on_tag`). `validate-release` then emits a warning and a job summary note instead of failing
+- `secret_scan` (boolean, default: `true`): run the `secret-scan` job, which scans the commits new in the event for secrets (see "Secret scanning"). With `false` the job is skipped and `check` still passes. The scans of the collection tarball and the test reports always run
 
 Secrets:
 
@@ -91,6 +93,28 @@ Secrets in Molecule jobs:
 - The token is sent to every server named in `galaxy_token_servers` whose URL the Ansible config sets. If your config maps one of those names to a public server (e.g. `community` to `https://galaxy.ansible.com/`), the token goes there: set `galaxy_token_servers` to the internal servers only.
 - Set `molecule_secret_scenarios` to the scenarios that need the secrets, and pass the secrets only on the events that need them (e.g. `${{ github.event_name != 'pull_request' && secrets.OP_SERVICE_ACCOUNT_TOKEN || '' }}`).
 - Secrets are only in the environment of the Molecule step, never in `GITHUB_ENV` or on a command line.
+
+Secret scanning:
+
+- [betterleaks](https://github.com/betterleaks/betterleaks) 1.10.1 is downloaded from its GitHub release and checked against SHA-256 checksums pinned in the workflow (Linux x64 and arm64). Every scan uses `--redact`, so the log, the annotations and the job summary never contain the secret; findings are not validated against live APIs.
+- `secret-scan` runs on `ubuntu-latest` with `contents: read`, without secrets and without running code from the repository. It checks out the full history and scans the commits new in the event:
+  - `pull_request`: `base..head` of the pull request; `merge_group`: `base_sha..head_sha`.
+  - `push`: `before..after`. For a new branch or tag (`before` is all zeros), or a force push whose old commit is gone, the commits of `after` that are on no other branch; a new tag on a commit of a branch scans nothing.
+  - Other events (`workflow_dispatch`, `schedule`): the files of the checked-out commit.
+- A secret that was committed and removed again in the same range is found: rotate it, then remove it from the history if needed.
+- Before anything leaves the run, the content is scanned and a finding fails the job, so the upload or publish does not happen:
+  - `build` and `build-collection` unpack the collection tarball and scan it before the artifact upload (and so before `publish-automationhub`).
+  - The Molecule jobs scan their JUnit report before uploading it: it can hold values a scenario fetched at runtime (`op read`, Galaxy tokens), which GitHub does not mask. betterleaks is installed after the Molecule step, so the code under test cannot replace it. These jobs run on `platform`, so with `test_reports` that runner needs `curl`, `tar`, `sha256sum` and access to `github.com`.
+  - The sanity jobs scan their JUnit reports before uploading them.
+- Each finding is listed as an error annotation and in the job summary with rule, file, line, commit (for commit scans) and fingerprint.
+- These scans catch secrets leaked by mistake; code under test that wants to leak a secret can always do so in other ways (see "Secrets in Molecule jobs").
+
+Configuration in the calling repository (at the repository root, read from the checked-out commit):
+
+- `.betterleaks.toml`, or `.gitleaks.toml` when there is none, replaces the built-in rules. Start it with `[extend]` and `useDefault = true` to keep them, and add filters for false positives (see the [betterleaks config docs](https://github.com/betterleaks/betterleaks/blob/v1.10.1/docs/config.md)). The workflow passes the file with `--config`; `BETTERLEAKS_CONFIG` and similar variables from the environment are ignored.
+- `.betterleaksignore`, or `.gitleaksignore`: one fingerprint per line to ignore a single finding. Copy it from the job summary; commit scans give `<commit>:<file>:<rule>:<line>`, the tarball and report scans `<file>:<rule>:<line>` relative to the unpacked collection or the report directory.
+- A `betterleaks:allow` (or `gitleaks:allow`) comment on the line also ignores a finding.
+- These files can hide findings, so treat changes to them like code changes (e.g. with `CODEOWNERS`). `secret-scan` warns when the scanned commits change one of them.
 
 Publishing:
 
@@ -384,6 +408,8 @@ jobs:
             # Defaults: build the tarball and upload JUnit reports on every run
             build_collection: true
             test_reports: true
+            # Default: scan new commits for secrets (tarball and reports are always scanned)
+            secret_scan: true
 ```
 
 This workflow is tested in this repo with the `test_collection` sample using `.github/workflows/test-self.yml`.

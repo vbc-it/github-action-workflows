@@ -141,6 +141,13 @@ on:
         required: false
         default: 'automationhub'
         type: string
+      secret_scan:
+        description: >-
+          Scan the commits new in the pull request or push for secrets with betterleaks
+          (secret-scan job). The collection tarball and test reports are always scanned
+        required: false
+        default: true
+        type: boolean
     secrets:
       automationhub_token:
         description: 'Token for publishing to private Automation Hub'
@@ -244,6 +251,186 @@ jobs:
         env:
           SKIP: ansible-lint
 
+  # Scans the commits that are new in this pull request, merge group or push
+  # (on other events the files of the commit) for secrets. Runs no code from
+  # the repository and holds no secrets.
+  secret-scan:
+    needs: validate-release
+    if: ${{ inputs.secret_scan }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # All branches and tags: the scan range is computed against them.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # betterleaks is downloaded from its GitHub release and checked against a
+      # pinned checksum; it needs curl, tar and sha256sum on Linux x64 or arm64.
+      # Also writes scan.sh, which every scan step of this workflow runs:
+      #   scan.sh <repository dir> <what> <betterleaks command and target...>
+      # It reads .betterleaks.toml (or .gitleaks.toml) and .betterleaksignore
+      # (or .gitleaksignore) of the repository dir, always redacts, never
+      # validates findings against live APIs, lists rule, file, line, commit
+      # and fingerprint of each finding (never the value) and fails on any.
+      # The test jobs only scan (and need it) with test_reports.
+      - &install-betterleaks
+        name: Install betterleaks
+        if: ${{ always() && (inputs.test_reports || !contains(fromJSON('["sanity", "molecule", "molecule-locked"]'), github.job)) }}
+        env:
+          BETTERLEAKS_VERSION: '1.10.1'
+          BETTERLEAKS_SHA256_X64: 'c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e'
+          BETTERLEAKS_SHA256_ARM64: '62a63199f9f61a6b5e5a6f58f048493db20fbc8c770014f4d903a4d97886e1bf'
+        run: |
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64) arch=x64 checksum="$BETTERLEAKS_SHA256_X64" ;;
+            Linux-aarch64|Linux-arm64) arch=arm64 checksum="$BETTERLEAKS_SHA256_ARM64" ;;
+            *) echo "No pinned betterleaks build for $(uname -sm)." >&2; exit 1 ;;
+          esac
+          dir="$RUNNER_TEMP/betterleaks"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          tarball="$dir/betterleaks.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --output "$tarball" \
+            "https://github.com/betterleaks/betterleaks/releases/download/v${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION}_linux_${arch}.tar.gz"
+          echo "${checksum}  ${tarball}" | sha256sum --check --strict -
+          tar -xzf "$tarball" -C "$dir" betterleaks
+          rm -f "$tarball"
+
+          cat > "$dir/scan.sh" <<'SCAN'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          repo=$1 what=$2
+          shift 2
+          here=$(cd "$(dirname "$0")" && pwd)
+          # Only the repository's files configure the scan, not the environment,
+          # which an earlier step running repository code can set (GITHUB_ENV).
+          unset BETTERLEAKS_CONFIG GITLEAKS_CONFIG BETTERLEAKS_CONFIG_TOML GITLEAKS_CONFIG_TOML
+          config=()
+          for name in .betterleaks.toml .gitleaks.toml; do
+            if [[ -f "$repo/$name" ]]; then
+              echo "Using the repository's $name"
+              config=(--config "$repo/$name")
+              break
+            fi
+          done
+          # One line per finding: rule, file, line, commit, fingerprint, separated
+          # by \x1f (IFS whitespace like a tab would merge an empty commit) and
+          # escaped for workflow commands. Never the secret.
+          template=$(mktemp "$here/template.XXXXXX")
+          report=$(mktemp "$here/report.XXXXXX")
+          cat > "$template" <<'TEMPLATE'
+          {{- define "e" }}{{ . | replace "%" "%25" | replace "\r" "%0D" | replace "\n" "%0A" | replace "\x1f" "%1F" }}{{ end }}
+          {{- range . }}
+          {{- template "e" .RuleID }}{{ "\x1f" }}{{ template "e" .File }}{{ "\x1f" }}{{ .StartLine }}
+          {{- "\x1f" }}{{ template "e" .Commit }}{{ "\x1f" }}{{ template "e" .Fingerprint }}{{ "\n" }}
+          {{- end }}
+          TEMPLATE
+          "$here/betterleaks" "$@" ${config[@]+"${config[@]}"} --gitleaks-ignore-path "$repo" \
+            --no-banner --no-color --redact --exit-code 3 --report-format template --report-template "$template" --report-path "$report"
+          rc=$?
+          findings=()
+          if [[ -f "$report" ]]; then
+            mapfile -t findings < <(grep -v '^$' "$report")
+          fi
+          rm -f "$template" "$report"
+          summary=${GITHUB_STEP_SUMMARY:-/dev/null}
+          if [[ ${#findings[@]} -eq 0 && $rc -eq 0 ]]; then
+            echo "No secrets found in $what."
+            printf '#### Secret scan\n\nNo secrets found in %s.\n' "$what" >> "$summary"
+            exit 0
+          fi
+          if [[ ${#findings[@]} -gt 0 ]]; then
+            {
+              printf '#### Secret scan\n\n%d possible secret(s) in %s. Rotate a real secret, then remove it;' "${#findings[@]}" "$what"
+              printf ' add the fingerprint of a false positive to .betterleaksignore.\n\n'
+              echo '| Rule | Location | Commit | Fingerprint |'
+              echo '|---|---|---|---|'
+            } >> "$summary"
+            for finding in "${findings[@]}"; do
+              IFS=$'\x1f' read -r rule file line commit fingerprint <<< "$finding"
+              echo "::error title=Secret detected::${rule} in ${file}:${line}${commit:+ (commit ${commit:0:12})}; fingerprint ${fingerprint}"
+              cells=("$rule" "$file:$line" "${commit:0:12}" "$fingerprint")
+              [[ -n "$commit" ]] || cells[2]=-
+              cells=("${cells[@]//\`/\'}")
+              cells=("${cells[@]//|/\\|}")
+              # shellcheck disable=SC2016  # Markdown code spans
+              printf '| `%s` | `%s` | `%s` | `%s` |\n' "${cells[@]}" >> "$summary"
+            done
+          fi
+          if [[ $rc -ne 0 && $rc -ne 3 ]]; then
+            echo "::error::betterleaks failed with exit code $rc while scanning $what"
+          fi
+          exit 1
+          SCAN
+          chmod +x "$dir/scan.sh"
+          "$dir/betterleaks" version
+
+      - name: Scan new commits for secrets
+        run: |
+          set -euo pipefail
+          scan="$RUNNER_TEMP/betterleaks/scan.sh"
+          base='' head=''
+          case "$GITHUB_EVENT_NAME" in
+            pull_request|pull_request_target)
+              base=$(jq -r '.pull_request.base.sha // ""' "$GITHUB_EVENT_PATH")
+              head=$(jq -r '.pull_request.head.sha // ""' "$GITHUB_EVENT_PATH") ;;
+            merge_group)
+              base=$(jq -r '.merge_group.base_sha // ""' "$GITHUB_EVENT_PATH")
+              head=$(jq -r '.merge_group.head_sha // ""' "$GITHUB_EVENT_PATH") ;;
+            push)
+              base=$(jq -r '.before // ""' "$GITHUB_EVENT_PATH")
+              head=$(jq -r '.after // ""' "$GITHUB_EVENT_PATH") ;;
+          esac
+          if [[ -z "$head" ]]; then
+            echo "A $GITHUB_EVENT_NAME event has no new commits; scanning the files of $GITHUB_SHA."
+            exec "$scan" "$GITHUB_WORKSPACE" "the files of ${GITHUB_SHA:0:12}" dir .
+          fi
+          if ! git cat-file -e "${head}^{commit}" 2> /dev/null; then
+            echo "::error::Commit $head of the event is not in the checkout"
+            exit 1
+          fi
+
+          if [[ "$GITHUB_EVENT_NAME" == push ]] && { [[ "$base" =~ ^0*$ ]] || ! git cat-file -e "${base}^{commit}" 2> /dev/null; }; then
+            # A new branch or tag, or a force push whose old commit is gone:
+            # the commits that are on no other branch.
+            others=()
+            while read -r ref sha; do
+              if [[ "$GITHUB_REF_TYPE" == branch && "$ref" == "refs/remotes/origin/$GITHUB_REF_NAME" ]]; then
+                continue
+              fi
+              others+=("$sha")
+            done < <(git for-each-ref --format='%(refname) %(objectname)' refs/remotes/origin)
+            range=("$head")
+            if [[ ${#others[@]} -gt 0 ]]; then
+              range+=(--not "${others[@]}")
+            fi
+          elif git cat-file -e "${base}^{commit}" 2> /dev/null; then
+            range=("$base..$head")
+          else
+            echo "::error::Base commit $base of the event is not in the checkout"
+            exit 1
+          fi
+
+          count=$(git rev-list --count "${range[@]}")
+          if [[ "$count" -eq 0 ]]; then
+            echo "No new commits to scan."
+            echo "No new commits to scan for secrets." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # The scan reads these files from the checked-out commit, so changes
+          # to them in the scanned commits can hide findings.
+          changed=$(git log --format= --name-only "${range[@]}" -- \
+            .betterleaks.toml .gitleaks.toml .betterleaksignore .gitleaksignore | sort -u | paste -sd' ' -)
+          if [[ -n "$changed" ]]; then
+            echo "::warning title=Secret scan configuration changed::These commits change ${changed}; review that change, it can hide findings"
+          fi
+          git log --oneline "${range[@]}"
+          exec "$scan" "$GITHUB_WORKSPACE" "$count new commit(s)" \
+            git --log-opts "--full-history --diff-filter=tuxdb ${range[*]}" .
 
   ansible-lint:
     needs: validate-release
@@ -387,8 +574,29 @@ jobs:
           # change detection and without coverage (sanity produces none).
           "$RUNNER_TEMP/ansible-sanity-venv/bin/ansible-test" sanity -v --color --junit --docker default
 
-      - name: Upload sanity test report
+      - *install-betterleaks
+
+      - name: Scan sanity test report for secrets
+        id: scan-report
         if: ${{ always() && inputs.test_reports && steps.place.outputs.collection-dir != '' }}
+        env:
+          COLLECTION_PATH: ${{ inputs.collection-path }}
+          COLLECTION_DIR: ${{ steps.place.outputs.collection-dir }}
+        run: |
+          # The repository root: src, unless the collection was the root and moved.
+          repo="$GITHUB_WORKSPACE/src"
+          if [[ -z "$COLLECTION_PATH" || "$COLLECTION_PATH" == "." ]]; then
+            repo="$GITHUB_WORKSPACE/$COLLECTION_DIR"
+          fi
+          if [[ ! -d "$COLLECTION_DIR/tests/output/junit" ]]; then
+            echo "No test report to scan."
+            exit 0
+          fi
+          cd "$COLLECTION_DIR/tests/output/junit"
+          "$RUNNER_TEMP/betterleaks/scan.sh" "$repo" "the sanity test report" dir .
+
+      - name: Upload sanity test report
+        if: ${{ always() && steps.scan-report.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-sanity-${{ steps.place.outputs.collection-id }}-${{ matrix.ansible }}-${{ github.run_attempt }}
@@ -1050,8 +1258,26 @@ jobs:
           ANSIBLE_FORCE_COLOR: '1'
           ANSIBLE_ROLES_PATH: "${GITHUB_WORKSPACE}/${{ inputs.collection-path }}/roles:~/.ansible/roles:/usr/share/ansible/roles:/etc/ansible/roles"
 
-      - name: Upload test report
+      # Installed after the Molecule step, so code that step ran cannot have
+      # replaced it. The report may hold values the scenario fetched at
+      # runtime (op read, Galaxy tokens), which GitHub does not mask.
+      - *install-betterleaks
+
+      - name: Scan test report for secrets
+        id: scan-report
         if: ${{ always() && steps.report.outputs.artifact != '' }}
+        env:
+          JUNIT_FILE: ${{ steps.report.outputs.file }}
+        run: |
+          if [[ ! -e "$JUNIT_FILE" ]]; then
+            echo "No test report to scan."
+            exit 0
+          fi
+          cd "$(dirname "$JUNIT_FILE")"
+          "$RUNNER_TEMP/betterleaks/scan.sh" "$GITHUB_WORKSPACE" "the Molecule test report" dir "$(basename "$JUNIT_FILE")"
+
+      - name: Upload test report
+        if: ${{ always() && steps.scan-report.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.report.outputs.artifact }}
@@ -1318,6 +1544,22 @@ jobs:
             echo "\`$tarball\` (sha256 \`$checksum\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - *install-betterleaks
+
+      # Scans what is uploaded or published: the unpacked tarball, not the
+      # checkout, so files left out by build_ignore are not scanned.
+      - &scan-tarball
+        name: Scan collection tarball for secrets
+        env:
+          TARBALL: ${{ steps.build.outputs.path }}
+        run: |
+          dir="$RUNNER_TEMP/collection-scan"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          tar -xzf "$TARBALL" -C "$dir"
+          cd "$dir"
+          "$RUNNER_TEMP/betterleaks/scan.sh" "$GITHUB_WORKSPACE" "the collection tarball $(basename "$TARBALL")" dir .
+
       - name: Upload collection tarball
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1334,6 +1576,7 @@ jobs:
     needs:
       - validate-release
       - pre-commit
+      - secret-scan
       - ansible-lint
       - sanity
       - changes
@@ -1353,7 +1596,7 @@ jobs:
         uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
         with:
           jobs: ${{ toJSON(needs) }}
-          allowed-skips: molecule, molecule-lock, molecule-locked, molecule-unlock, build
+          allowed-skips: secret-scan, molecule, molecule-lock, molecule-locked, molecule-unlock, build
 
   # Builds the release tarball without any secrets, on a fresh GitHub-hosted
   # runner (no internal access needed, nothing left behind by earlier jobs), with
@@ -1395,6 +1638,7 @@ jobs:
           enable-cache: false
 
       - name: Build collection artifact
+        id: build
         working-directory: ${{ inputs.collection-path }}
         env:
           ANSIBLE_CORE_VERSION: "2.20.11"
@@ -1416,6 +1660,11 @@ jobs:
             exit 1
           fi
           sha256sum "${artifacts[0]}"
+          echo "path=$PWD/${artifacts[0]}" >> "$GITHUB_OUTPUT"
+
+      - *install-betterleaks
+
+      - *scan-tarball
 
       # Unique per call of this workflow; the publish job downloads it by ID.
       # Kept long enough for a delayed environment approval.
