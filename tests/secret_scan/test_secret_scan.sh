@@ -6,12 +6,18 @@
 #     with a fake leak, including a pull request that tries to allowlist its own
 #     leak (config, ignore file and an inline allow comment);
 #   - image scan of the clean fixture tests/container_image and the leaking
-#     fixture tests/container_image_leak, built with docker and exported with skopeo.
+#     fixture tests/container_image_leak, built with docker and exported with skopeo;
+#   - image scan of the targets of tests/container_image_on_base, built on
+#     tests/container_image_base (a base image with a fake token) pushed to a local
+#     registry (registry:3.0.0): the base image's layers are left out unless
+#     SCAN_BASE_LAYERS, layers the build adds are scanned, and an unknown base
+#     scans everything.
 # Every fake token must be absent from the logs, summaries and reports.
 #
-# Needs bash 4+, git, jq, curl, sha256sum, docker (BuildKit), skopeo and uv (or
-# PYTHON pointing at a python with PyYAML). BETTERLEAKS=/path/to/betterleaks
-# skips the install step, e.g. to run locally with a macOS build.
+# Needs bash 4+, git, jq, curl, sha256sum, docker (BuildKit, buildx), skopeo and uv
+# (or PYTHON pointing at a python with PyYAML), and network access to Docker Hub.
+# BETTERLEAKS=/path/to/betterleaks skips the install step, e.g. to run locally
+# with a macOS build.
 # Run from anywhere: tests/secret_scan/test_secret_scan.sh
 # shellcheck disable=SC2015  # pass() and fail() never fail
 set -euo pipefail
@@ -26,9 +32,13 @@ fi
 
 work=$(mktemp -d)
 images=()
+registry=""
 cleanup() {
   if [[ ${#images[@]} -gt 0 ]]; then
     docker image rm --force "${images[@]}" > /dev/null 2>&1 || true
+  fi
+  if [[ -n "$registry" ]]; then
+    docker rm --force "$registry" > /dev/null 2>&1 || true
   fi
   rm -rf "$work"
 }
@@ -62,7 +72,10 @@ for step_id in ("source-scan", "image-scan"):
     run = steps[ids.index(step_id)]["run"]
     assert "--redact" in run and "--ignore-gitleaks-allow" in run and "--validation" not in run, step_id
 assert build["permissions"] == {"contents": "read"}, build["permissions"]
-print("ok   step order, --redact, --ignore-gitleaks-allow, no --validation, contents: read")
+assert '--metadata-file "$BUILD_METADATA_FILE"' in steps[names.index("Build image")]["run"], \
+    "the build must write the metadata that the image scan reads the base image from"
+assert steps[ids.index("image-scan")]["env"]["SCAN_BASE_LAYERS"] == "${{ inputs.image_scan_base_layers }}"
+print("ok   step order, --redact, --ignore-gitleaks-allow, no --validation, contents: read, build metadata")
 PY
 
 failures=0
@@ -246,10 +259,11 @@ check_redacted dispatch-leak "$work/scan-dispatch-leak"
 # 5. Image scan of the fixtures.
 printf 'fixture-value' > "$work/fixture_secret"
 docker build --load --quiet --file tests/container_image/Dockerfile --build-arg GREETING=hello \
-  --secret "id=fixture_secret,src=$work/fixture_secret" --iidfile "$work/iid-clean" tests/container_image > /dev/null
+  --secret "id=fixture_secret,src=$work/fixture_secret" --metadata-file "$work/meta-clean.json" \
+  --iidfile "$work/iid-clean" tests/container_image > /dev/null
 images+=("$(cat "$work/iid-clean")")
 docker build --load --quiet --file tests/container_image_leak/Dockerfile \
-  --iidfile "$work/iid-leak" tests/container_image_leak > /dev/null
+  --metadata-file "$work/meta-leak.json" --iidfile "$work/iid-leak" tests/container_image_leak > /dev/null
 images+=("$(cat "$work/iid-leak")")
 image_token=$(docker run --rm "$(cat "$work/iid-leak")" cat /etc/fake-op-service-account-token.env | sed -n 's/^OP_SERVICE_ACCOUNT_TOKEN=//p')
 if [[ "$image_token" =~ ^ops_eyJ[A-Za-z0-9+/]{250,}$ ]]; then
@@ -263,12 +277,23 @@ for fixture in clean leak; do
   skopeo copy --quiet "docker-daemon:$(cat "$work/iid-$fixture")" "oci-archive:$work/archive-$fixture/image.tar"
 done
 
-# image_scan <run name> <fixture> <scan dir with the collected config> <workspace>
+# Lets skopeo in the image scan read the local registry over http.
+registries_conf="$work/registries.conf"
+: > "$registries_conf"
+
+# image_scan <run name> <fixture> <scan dir with the collected config> <workspace> [VAR=value...]
 image_scan() {
-  run_step image-scan "$4" "$1" SCAN_DIR="$3" ARCHIVE_DIR="$work/archive-$2" SBOM=false SBOM_DIR=
+  local name=$1 fixture=$2 scan_dir=$3 ws=$4
+  shift 4
+  run_step image-scan "$ws" "$name" SCAN_DIR="$scan_dir" ARCHIVE_DIR="$work/archive-$fixture" SBOM=false SBOM_DIR= \
+    BUILD_METADATA_FILE="$work/meta-$fixture.json" SCAN_BASE_LAYERS=false \
+    CONTAINERS_REGISTRIES_CONF="$registries_conf" "$@"
 }
 image_scan image-clean clean "$work/scan-push-leak" "$work/plain/push"
 expect image-clean 0 ""
+grep -qF 'busybox@sha256:a7dbc319b143' "$work/runs/image-clean/summary" \
+  && pass "image-clean: the busybox layer is resolved as the base image" \
+  || fail "image-clean: the summary does not name busybox as the base image"
 # The pull request's own allowlist also lists the image path; it is ignored.
 image_scan image-leak leak "$work/scan-pr-self-allowlist" "$work/selfallow/pr"
 expect image-leak 1 1password-service-account-token
@@ -280,6 +305,76 @@ grep -q 'layer-[0-9]*\.tar\.gz!etc/fake-op-service-account-token\.env' "$work/ru
 check_redacted image-leak "$work/scan-pr-self-allowlist"
 image_scan image-base-allowlist leak "$work/scan-pr-base-allowlist" "$work/baseallow/pr"
 expect image-base-allowlist 0 ""
+
+# 6. A base image with a fake token, pulled by digest from a local registry.
+# The port is chosen here: Docker Desktop's daemon cannot push to a host port
+# that docker picked (-p 127.0.0.1::5000).
+for _ in 1 2 3 4 5; do
+  port=$((49152 + RANDOM % 16384))
+  if registry=$(docker run --detach --rm --quiet -p "127.0.0.1:${port}:5000" \
+    registry:3.0.0@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e 2> /dev/null); then
+    break
+  fi
+  registry=""
+done
+if [[ -z "$registry" ]]; then
+  echo "Could not start the local registry." >&2
+  exit 1
+fi
+printf '[[registry]]\nlocation = "127.0.0.1:%s"\ninsecure = true\n' "$port" > "$registries_conf"
+base_tag="127.0.0.1:${port}/base:test"
+docker build --load --quiet --file tests/container_image_base/Dockerfile --tag "$base_tag" \
+  tests/container_image_base > /dev/null
+images+=("$base_tag")
+docker push --quiet "$base_tag" > /dev/null
+base_digest=$(CONTAINERS_REGISTRIES_CONF="$registries_conf" skopeo inspect --raw "docker://$base_tag" | sha256sum | cut -c1-64)
+base="127.0.0.1:${port}/base@sha256:${base_digest}"
+base_token=$(docker run --rm "$base_tag" cat /usr/share/doc/example-app/example.env | sed -n 's/^OP_SERVICE_ACCOUNT_TOKEN=//p')
+tokens+=("$base_token")
+
+# The copy-context target copies the base image's own token from the build context.
+mkdir -p "$work/on-base"
+cp tests/container_image_on_base/Dockerfile "$work/on-base/Dockerfile"
+printf 'OP_SERVICE_ACCOUNT_TOKEN=%s\n' "$base_token" > "$work/on-base/fake.env"
+for target in clean copy-context copy-from-builder from-builder; do
+  docker build --load --quiet --build-arg "BASE=$base" --target "$target" \
+    --metadata-file "$work/meta-on-base-$target.json" --iidfile "$work/iid-on-base-$target" "$work/on-base" > /dev/null
+  images+=("$(cat "$work/iid-on-base-$target")")
+  mkdir -p "$work/archive-on-base-$target"
+  skopeo copy --quiet "docker-daemon:$(cat "$work/iid-on-base-$target")" "oci-archive:$work/archive-on-base-$target/image.tar"
+done
+tokens+=("$(docker run --rm "$(cat "$work/iid-on-base-from-builder")" cat /tmp/fake.env | sed -n 's/^OP_SERVICE_ACCOUNT_TOKEN=//p')")
+tokens+=("$(docker run --rm "$(cat "$work/iid-on-base-copy-from-builder")" cat /etc/fake.env | sed -n 's/^OP_SERVICE_ACCOUNT_TOKEN=//p')")
+
+image_scan image-base-default on-base-clean "$work/scan-push-leak" "$work"
+expect image-base-default 0 ""
+grep -qF "127.0.0.1:${port}/base@sha256:${base_digest:0:12}" "$work/runs/image-base-default/summary" \
+  && pass "image-base-default: the base image is resolved from the provenance" \
+  || fail "image-base-default: the summary does not name the base image"
+check_redacted image-base-default "$work/scan-push-leak"
+
+image_scan image-base-layers on-base-clean "$work/scan-push-leak" "$work" SCAN_BASE_LAYERS=true
+expect image-base-layers 1 1password-service-account-token
+grep -q 'layer-[0-9]*\.tar\.gz!usr/share/doc/example-app/example\.env' "$work/runs/image-base-layers/summary" \
+  && pass "image-base-layers: summary names the base image's file" || fail "image-base-layers: summary lacks the base image's file"
+check_redacted image-base-layers "$work/scan-push-leak"
+
+for target in copy-context copy-from-builder from-builder; do
+  image_scan "image-$target" "on-base-$target" "$work/scan-push-leak" "$work"
+  expect "image-$target" 1 1password-service-account-token
+  check_redacted "image-$target" "$work/scan-push-leak"
+done
+
+# Without metadata, or with a base image that cannot be read, every layer is scanned.
+image_scan image-no-metadata on-base-clean "$work/scan-push-leak" "$work" BUILD_METADATA_FILE="$work/missing.json"
+expect image-no-metadata 1 1password-service-account-token
+jq '."buildx.build.provenance".materials[].digest.sha256 |= "0000000000000000000000000000000000000000000000000000000000000000"' \
+  "$work/meta-on-base-clean.json" > "$work/meta-unresolvable.json"
+image_scan image-unresolvable-base on-base-clean "$work/scan-push-leak" "$work" BUILD_METADATA_FILE="$work/meta-unresolvable.json"
+expect image-unresolvable-base 1 1password-service-account-token
+grep -q '^::warning::' "$work/runs/image-unresolvable-base/log" \
+  && pass "image-unresolvable-base: warns that the base image could not be read" \
+  || fail "image-unresolvable-base: no warning"
 
 if [[ "$failures" -gt 0 ]]; then
   echo "${failures} failure(s)"
