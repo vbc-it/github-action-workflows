@@ -63,8 +63,8 @@ on:
         type: boolean
       sign:
         description: >-
-          Sign the pushed digest with cosign keyless signing (GitHub OIDC, public Sigstore); the calling
-          job must grant id-token: write
+          Sign the pushed digest with cosign and the key in secrets.cosign_private_key, without Fulcio
+          and without an entry in a transparency log
         required: false
         default: false
         type: boolean
@@ -142,6 +142,14 @@ on:
         required: false
       aap_password:
         description: 'Password of aap_username'
+        required: false
+      cosign_private_key:
+        description: >-
+          Encrypted cosign private key (cosign generate-key-pair) to sign with; required when sign is
+          true. Prefer an environment secret COSIGN_PRIVATE_KEY in push_environment
+        required: false
+      cosign_password:
+        description: 'Password of cosign_private_key; prefer an environment secret COSIGN_PASSWORD in push_environment'
         required: false
     outputs:
       digest:
@@ -327,11 +335,11 @@ jobs:
     environment: ${{ inputs.push_environment }}
     timeout-minutes: 60
     # No permissions key: the job gets the token as the caller grants it, so that
-    # sign and provenance can use id-token: write and attestations: write without
-    # every caller having to grant them (a job that requests more than the caller
-    # grants stops the whole run). Nothing in this job uses the repository token
-    # otherwise; the caller should grant only contents: read plus what sign and
-    # provenance need.
+    # provenance can use id-token: write and attestations: write without every
+    # caller having to grant them (a job that requests more than the caller grants
+    # stops the whole run). Nothing in this job uses the repository token
+    # otherwise; the caller should grant only contents: read plus what provenance
+    # needs.
     outputs:
       digest: ${{ steps.push.outputs.digest }}
       image_ref: ${{ steps.push.outputs.image_ref }}
@@ -344,6 +352,7 @@ jobs:
           {
             echo "ARCHIVE_DIR=${RUNNER_TEMP}/image-${build}"
             echo "SBOM_DIR=${RUNNER_TEMP}/sbom-${build}"
+            echo "SIGNING_DIR=${RUNNER_TEMP}/signing-${build}"
             # skopeo reads REGISTRY_AUTH_FILE, cosign reads config.json in DOCKER_CONFIG.
             echo "REGISTRY_AUTH_FILE=${RUNNER_TEMP}/registry-auth-${build}/config.json"
             echo "DOCKER_CONFIG=${RUNNER_TEMP}/registry-auth-${build}"
@@ -381,7 +390,9 @@ jobs:
           TAGS: ${{ inputs.tags }}
           BUILD_REF: ${{ inputs.ref }}
           BUILT_DIGEST: ${{ needs.build.outputs.digest }}
-          OIDC_NEEDED: ${{ inputs.sign || inputs.provenance }}
+          SIGN: ${{ inputs.sign }}
+          SIGNING_KEY_SET: ${{ secrets.cosign_private_key != '' }}
+          PROVENANCE: ${{ inputs.provenance }}
         run: |
           set -o pipefail
 
@@ -391,8 +402,12 @@ jobs:
           fi
 
           # Fail before pushing rather than leave an unsigned image behind.
-          if [[ "$OIDC_NEEDED" == "true" && -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]]; then
-            echo "sign and provenance need id-token: write in the permissions of the calling job." >&2
+          if [[ "$SIGN" == "true" && "$SIGNING_KEY_SET" != "true" ]]; then
+            echo "sign=true requires secrets.cosign_private_key (an environment secret COSIGN_PRIVATE_KEY in the push environment)." >&2
+            exit 1
+          fi
+          if [[ "$PROVENANCE" == "true" && -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]]; then
+            echo "provenance needs id-token: write in the permissions of the calling job." >&2
             exit 1
           fi
 
@@ -465,21 +480,42 @@ jobs:
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
           echo "image_ref=${REPOSITORY}@${digest}" >> "$GITHUB_OUTPUT"
 
-      # Keyless: cosign gets a short-lived certificate for the workflow identity from
-      # Fulcio and logs the signature in Rekor (public Sigstore instance).
+      # Signs with the key from the environment. cosign reads the key from the
+      # variable (env://), so it is never in a file or in the arguments. The signing
+      # config lists no Fulcio, Rekor or timestamp service: cosign uploads the
+      # signature only to the registry, and cannot fall back to keyless signing.
+      # Without it, cosign 3 fetches the public Sigstore signing config and logs the
+      # signature in the public Rekor.
       - name: Sign image
         if: ${{ inputs.sign }}
         env:
           IMAGE_REF: ${{ steps.push.outputs.image_ref }}
           SBOM: ${{ inputs.sbom }}
           COSIGN: ${{ runner.temp }}/cosign/cosign
+          COSIGN_PRIVATE_KEY: ${{ secrets.cosign_private_key }}
+          COSIGN_PASSWORD: ${{ secrets.cosign_password }}
         run: |
-          "$COSIGN" sign --yes "$IMAGE_REF"
-          echo "Signed \`${IMAGE_REF}\`" >> "$GITHUB_STEP_SUMMARY"
+          install -d -m 700 "$SIGNING_DIR"
+          signing_config="${SIGNING_DIR}/signing-config.json"
+          printf '%s\n' '{"mediaType":"application/vnd.dev.sigstore.signingconfig.v0.2+json"}' > "$signing_config"
+          public_key="${SIGNING_DIR}/cosign.pub"
+          "$COSIGN" public-key --key env://COSIGN_PRIVATE_KEY --outfile "$public_key"
+
+          "$COSIGN" sign --yes --key env://COSIGN_PRIVATE_KEY --signing-config "$signing_config" "$IMAGE_REF"
+          # Check that the signature in the registry verifies with the public key.
+          "$COSIGN" verify --key "$public_key" --insecure-ignore-tlog=true "$IMAGE_REF" > /dev/null
+          echo "Signed \`${IMAGE_REF}\` with the key" >> "$GITHUB_STEP_SUMMARY"
           if [[ "$SBOM" == "true" ]]; then
-            "$COSIGN" attest --yes --type spdxjson --predicate "${SBOM_DIR}/sbom.spdx.json" "$IMAGE_REF"
+            "$COSIGN" attest --yes --key env://COSIGN_PRIVATE_KEY --signing-config "$signing_config" \
+                --type spdxjson --predicate "${SBOM_DIR}/sbom.spdx.json" "$IMAGE_REF"
+            "$COSIGN" verify-attestation --key "$public_key" --insecure-ignore-tlog=true --type spdxjson "$IMAGE_REF" > /dev/null
             echo "Attached the SBOM as a signed SPDX attestation" >> "$GITHUB_STEP_SUMMARY"
           fi
+          {
+            echo '```'
+            cat "$public_key"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Attest build provenance
         if: ${{ inputs.provenance }}
@@ -492,7 +528,7 @@ jobs:
       - name: Remove archive and registry credentials
         if: ${{ always() }}
         run: |
-          rm -rf "$DOCKER_CONFIG" "$ARCHIVE_DIR" "${ARCHIVE_DIR}.digest" "$SBOM_DIR"
+          rm -rf "$DOCKER_CONFIG" "$ARCHIVE_DIR" "${ARCHIVE_DIR}.digest" "$SBOM_DIR" "$SIGNING_DIR"
 
   deploy:
     needs: push
