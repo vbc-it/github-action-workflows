@@ -1,0 +1,11 @@
+# Triage found no work owed: the gate is skipped and the run is not verified.
+fixture:
+  expect: completed
+  authored: failed
+exec-code: true
+preflight: "preflight passed"
+ship:
+  delivered: false
+  reason: no_action
+  pr_url: ""
+  summary: The issue is already fixed on main.

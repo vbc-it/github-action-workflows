@@ -1,0 +1,16 @@
+# A ready PR whose local checks failed must not report verified.
+fixture:
+  expect: completed
+  authored: failed
+exec-code: true
+preflight: "preflight passed"
+ship:
+  delivered: true
+  reason: delivered
+  pr_url: https://github.com/vbc-it/github-action-workflows/pull/1
+  summary: Delivered the change.
+local-gate:
+  passed: false
+  head: 0123456789abcdef0123456789abcdef01234567
+  failed: [pre-commit]
+  summary: Local checks failed at 0123456 (pre-commit).
