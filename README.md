@@ -441,4 +441,4 @@ jobs:
             secret_scan: true
 ```
 
-This workflow is tested in this repo with the `test_collection` sample using `.github/workflows/test-self.yml`.
+This workflow is tested in this repo by `.github/workflows/test-self.yml` with two fixture collections: `tests/ansible_collections/legacy_collection` (legacy layout, role-local `molecule/` folders) and `tests/ansible_collections/native_collection` (native layout, collection-level `extensions/molecule/`).
