@@ -6,7 +6,7 @@ Guidance for coding agents working in this repository.
 
 - This repository provides reusable GitHub Actions workflows for Ansible collection CI.
 - Primary workflow under development is [ansible-collection](.github/workflows/ansible-collection.yml).
-- [container-image](.github/workflows/container-image.yml) builds one image with `docker build` in a job without secrets, hands it over as an OCI archive artifact to a `push` job (caller's `push_environment`) that pushes it with `skopeo --preserve-digests`, and optionally launches an AAP job template by digest from a `deploy` job (caller's `deploy_environment`). Keep credentials out of `build` (except the caller's `build_secrets`); `sign`/`provenance` run in `push`, which therefore declares no `permissions` and inherits the caller's grant. The betterleaks secret scans (source before the build, image layers/config/SBOM before any upload) also run in `build`. Its fixture is `tests/container_image` (checks a build secret; self-test also runs `sbom`); `tests/container_image_leak` must fail the image scan (its test-self call fails by design, `container-image-leak-check` asserts that); pushing, signing, provenance and the AAP launch are not covered by the self-test.
+- [container-image](.github/workflows/container-image.yml) builds one image with `docker build` in a job without secrets, hands it over as an OCI archive artifact to a `push` job (caller's `push_environment`) that pushes it with `skopeo --preserve-digests`, and optionally launches an AAP job template by digest from a `deploy` job (caller's `deploy_environment`). Keep credentials out of `build` (except the caller's `build_secrets`); `sign`/`provenance` run in `push`, which therefore declares no `permissions` and inherits the caller's grant. The betterleaks secret scans (source before the build, image layers/config/SBOM before any upload) also run in `build`. Its fixture is `tests/container_image` (checks a build secret; self-test also runs `sbom`); `tests/container_image_leak` must fail the image scan, which `tests/secret_scan/test_secret_scan.sh` (test-self job `secret-scan-logic`) asserts by running the extracted scan steps; pushing, signing, provenance and the AAP launch are not covered by the self-test.
 - Self-test entrypoint is [test-self](.github/workflows/test-self.yml).
 
 ## First Files To Read
@@ -31,6 +31,8 @@ Run from repository root unless noted otherwise.
   - `cd tests/ansible_collections/native_collection && uv run molecule list -f yaml`
 - Discover step unit tests (needs bash 4+, jq and both fixtures synced):
   - `tests/discover/test_discover.sh`
+- Secret scan step tests (needs git, jq, docker, skopeo and uv; `BETTERLEAKS=<path>` uses a local betterleaks, e.g. on macOS):
+  - `tests/secret_scan/test_secret_scan.sh`
 - Lock job and Molecule plan tests against a mock GitHub API (needs bash 4+, curl, jq, PyYAML):
   - `PYTHON=tests/ansible_collections/legacy_collection/.venv/bin/python tests/lock/test_lock.sh`
 

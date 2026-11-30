@@ -47,6 +47,26 @@ jobs:
 
   # Unit tests of the changes and discover step scripts, including the cases
   # that must fail discover (which a call of the reusable workflow cannot assert).
+  # Tests of the secret scan step scripts of container-image, including a
+  # leaking image and pull requests that try to allowlist their own leak (cases
+  # that must fail the build, which a call of the reusable workflow cannot assert
+  # without failing the run).
+  secret-scan-logic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.9"
+
+      - name: Run secret scan tests
+        run: tests/secret_scan/test_secret_scan.sh
+
   discover-logic:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -164,35 +184,3 @@ jobs:
     secrets:
       # Checked by the fixture Dockerfile; not a real secret.
       build_secrets: fixture_secret=fixture-value
-
-  # Negative test of the image secret scan: the fixture writes a fake 1Password
-  # service account token into the image, so the build job of this call must
-  # fail. Its failure is expected (and marks the run as failed, since a job
-  # that calls a reusable workflow cannot use continue-on-error);
-  # container-image-leak-check passes only if the scan failed the build.
-  container-image-leak:
-    uses: ./.github/workflows/container-image.yml
-    with:
-      platform: ubuntu-latest
-      image: container-image-leak-fixture
-      context: tests/container_image_leak
-      dockerfile: tests/container_image_leak/Dockerfile
-
-  container-image-leak-check:
-    needs: container-image-leak
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    permissions: {}
-    steps:
-      # The container-image job scans the same commits and passes, so the
-      # finding comes from the image.
-      - name: Expect the image scan to have found the fake token
-        env:
-          RESULT: ${{ needs.container-image-leak.result }}
-          RULES: ${{ needs.container-image-leak.outputs.secret_scan_rules }}
-        run: |
-          if [[ "$RESULT" != "failure" || " ${RULES} " != *" 1password-service-account-token "* ]]; then
-            echo "Expected the leak fixture to fail its secret scan with 1password-service-account-token, got result '${RESULT}' and rules '${RULES}'." >&2
-            exit 1
-          fi
-          echo "The image scan failed the build of the leak fixture as expected."
