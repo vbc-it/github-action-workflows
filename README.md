@@ -142,12 +142,38 @@ Build secrets and base images:
 
   Base images from a private registry need a `registries` entry with credentials in the same file.
 
-Signing, SBOM and provenance (all off by default):
+Provenance, SBOM and signing (all off by default):
 
+- `provenance: true` is the recommended way to prove that an image was built by this shared workflow. After the push, the `push` job creates a GitHub artifact attestation with SLSA build provenance for `<registry>/<namespace>/<image>@<digest>` with `actions/attest-build-provenance`. It is signed with a short-lived certificate issued for the OIDC token of the run, so the certificate names this reusable workflow (with its ref) as the signer, and the calling repository, its ref and commit as the source; no key has to be managed (a reusable workflow cannot read secrets of its own repository, so a central signing key is not possible). The attestation is stored by GitHub and pushed to the registry next to the image (as an OCI referrer, or in a `sha256-<digest>` tag where the registry has no referrers API), with the registry credentials of the push job.
+  - Private and internal repositories: the attestation is signed by GitHub's own Sigstore instance and is not written to any public transparency log. This needs GitHub Enterprise Cloud.
+  - Public repositories: it is signed with the public Sigstore and logged in the public Rekor log, with the image name and digest, the calling repository, the workflow, the ref and the commit.
+  - The caller must grant `id-token: write` and `attestations: write` (see the permissions table below) and set `provenance: true`.
+  - Builds run on self-hosted runners, so the attestation proves which workflow, repository and commit produced the digest, not that the build host was clean; protect the runners accordingly.
+  - With `ref`, the certificate still names the ref and commit of the run, not the one that was built.
+- Verify an image with `gh attestation verify`. `--signer-workflow` requires that this shared workflow signed it, so a workflow in the calling repository cannot forge it; `--owner` requires a repository of the organization:
+
+  ```sh
+  gh attestation verify oci://<registry>/<namespace>/<image>@<digest> \
+      --owner vbc-it \
+      --signer-workflow vbc-it/github-action-workflows/.github/workflows/container-image.yml
+  ```
+
+  Add `--repo vbc-it/netbox-docker` to require a specific calling repository, `--signer-workflow vbc-it/github-action-workflows/.github/workflows/container-image.yml@refs/tags/v2.0.0` to require a release of the shared workflow, and `--source-ref refs/heads/main` to accept only images built from `main`. `--source-ref` compares exactly; to accept `main` or any `v*` tag, check the ref in the JSON output:
+
+  ```sh
+  gh attestation verify oci://quay.vbc.ac.at/it/netbox@sha256:... \
+      --owner vbc-it \
+      --signer-workflow vbc-it/github-action-workflows/.github/workflows/container-image.yml \
+      --format json \
+      --jq '.[].verificationResult.signature.certificate.sourceRepositoryRef' |
+      grep -Eqx 'refs/heads/main|refs/tags/v.*' && echo verified
+  ```
+
+  `gh` fetches the attestation from the GitHub API (it needs a token with read access to the repository); add `--bundle-from-oci` to read it from the registry instead. `gh` reads registry credentials from `docker login`. Do not use `--deny-self-hosted-runners`: the push job runs on a self-hosted runner.
+- In a cluster, an admission controller can enforce the same policy: the [Sigstore policy-controller](https://docs.sigstore.dev/policy-controller/overview/) with GitHub's trust root, as installed by GitHub's [`trust-policies` Helm chart](https://github.com/github/artifact-attestations-helm-charts), and a `ClusterImagePolicy` that requires a provenance attestation (`https://slsa.dev/provenance/v1`) from the issuer `https://token.actions.githubusercontent.com` with a subject matching `^https://github.com/vbc-it/github-action-workflows/.github/workflows/container-image.yml@refs/.*`. Attestations of private and internal repositories only verify with GitHub's trust root, not with the public Sigstore one.
 - `sbom: true`: `build` scans the exported image with [syft](https://github.com/anchore/syft) (`1.57.0`, downloaded from its GitHub release and checked against a pinned SHA-256) and uploads an SPDX JSON SBOM as the artifact `sbom-<run>-<attempt>-<hash>`. This also works with `push: false`.
-- `sign: true`: after the push, the `push` job signs the digest with [cosign](https://github.com/sigstore/cosign) (`v3.1.4`, installed with the pinned `sigstore/cosign-installer`, which checks the binary's checksum) and the private key in the `cosign_private_key` secret, decrypted with `cosign_password`. cosign reads the key from an environment variable of the signing step (`--key env://COSIGN_PRIVATE_KEY`), so it is neither written to disk nor passed as an argument. The signature is stored in the registry next to the image (as an OCI referrer, or a `sha256-<digest>` tag where the registry has no referrers API) and nowhere else: cosign gets a signing config without any Sigstore service (`--signing-config`), so it uses no Fulcio certificate, no timestamp authority and writes no entry to the public Rekor transparency log, and it fails instead of falling back to keyless signing. The job then verifies the stored signature with the matching public key and writes that key to the job summary. With `sbom: true` as well, the SBOM is attached as an `spdxjson` attestation signed with the same key, also without a log entry. `push` fails before pushing when `sign` is set and the key secret is empty.
-- `provenance: true`: the `push` job creates a GitHub artifact attestation with SLSA build provenance for `<registry>/<namespace>/<image>@<digest>` with `actions/attest-build-provenance`. It is stored by GitHub, not pushed to the registry. Artifact attestations in private and internal repositories need GitHub Enterprise Cloud and are signed by GitHub's own Sigstore instance; in public repositories they are signed with the public Sigstore and logged in the public Rekor log with the image digest, the calling repository, the workflow, the ref and the commit.
-- `push_runner` must reach `github.com` to download cosign for `sign`, and the GitHub API for `provenance`. Signing contacts no Sigstore service.
+- `sign: true` (optional, in addition to `provenance`): after the push, the `push` job signs the digest with [cosign](https://github.com/sigstore/cosign) (`v3.1.4`, installed with the pinned `sigstore/cosign-installer`, which checks the binary's checksum) and the private key in the `cosign_private_key` secret, decrypted with `cosign_password`. Use it when verifiers need a key of the calling team, e.g. an admission controller without access to GitHub's trust root. cosign reads the key from an environment variable of the signing step (`--key env://COSIGN_PRIVATE_KEY`), so it is neither written to disk nor passed as an argument. The signature is stored in the registry next to the image (as an OCI referrer, or a `sha256-<digest>` tag where the registry has no referrers API) and nowhere else: cosign gets a signing config without any Sigstore service (`--signing-config`), so it uses no Fulcio certificate, no timestamp authority and writes no entry to the public Rekor transparency log, and it fails instead of falling back to keyless signing. The job then verifies the stored signature with the matching public key and writes that key to the job summary. With `sbom: true` as well, the SBOM is attached as an `spdxjson` attestation signed with the same key, also without a log entry. `push` fails before pushing when `sign` is set and the key secret is empty.
+- `push_runner` must reach `github.com` to download cosign for `sign`, and the GitHub API and Sigstore (GitHub's for private and internal repositories, the public one otherwise) for `provenance`. Key-based signing contacts no Sigstore service.
 - Create the signing key once per calling repository (or per team) with `cosign generate-key-pair`, which asks for a password and writes the encrypted private key `cosign.key` and the public key `cosign.pub`. Store the private key and its password as environment secrets of the `registry` environment (your `push_environment`), so that only approved runs on allowed branches and tags can sign:
 
   ```sh
@@ -157,17 +183,14 @@ Signing, SBOM and provenance (all off by default):
   ```
 
   Then keep `cosign.key` and the password in the team's password manager (or delete the file) and publish `cosign.pub` where verifiers get it, e.g. committed to the calling repository. To rotate, create a new pair, replace both secrets and publish the new public key next to the old one: earlier signatures only verify with the old key.
-- Verify a signature and the SBOM attestation with the public key. The signatures have no transparency log entry, so verifiers must skip that check (`--insecure-ignore-tlog=true` in cosign 3; an admission controller such as Kyverno or the Sigstore policy-controller needs the equivalent setting):
+- Verify a key signature and the SBOM attestation with the public key. The signatures have no transparency log entry, so verifiers must skip that check (`--insecure-ignore-tlog=true` in cosign 3; an admission controller such as Kyverno or the Sigstore policy-controller needs the equivalent setting):
 
   ```sh
   cosign verify --key cosign.pub --insecure-ignore-tlog=true quay.vbc.ac.at/it/netbox@sha256:...
   cosign verify-attestation --key cosign.pub --insecure-ignore-tlog=true --type spdxjson quay.vbc.ac.at/it/netbox@sha256:...
-  gh attestation verify oci://quay.vbc.ac.at/it/netbox@sha256:... \
-      --repo vbc-it/netbox-docker \
-      --signer-workflow vbc-it/github-action-workflows/.github/workflows/container-image.yml
   ```
 
-  `cosign` and `gh` read registry credentials from `docker login`. The key only proves that a run with access to the `registry` environment signed the digest, not which repository or ref built it; that is what `provenance` records.
+  The key only proves that a run with access to the `registry` environment signed the digest, not which workflow, repository or ref built it; that is what `provenance` records.
 
 Environments (the push and deploy gate):
 
@@ -215,8 +238,8 @@ Inputs:
 - `push_environment` (string, default: `registry`): GitHub environment of the `push` job in the calling repository
 - `deploy_environment` (string, default: `aap`): GitHub environment of the `deploy` job in the calling repository
 - `sbom` (boolean, default: `false`): generate an SPDX SBOM with syft and upload it as an artifact; with `sign`, attach it as a signed attestation
-- `sign` (boolean, default: `false`): sign the pushed digest with cosign and the key in `cosign_private_key`, without a transparency log entry
-- `provenance` (boolean, default: `false`): create a GitHub artifact attestation with build provenance for the pushed digest; needs `id-token: write` and `attestations: write`
+- `sign` (boolean, default: `false`): additionally sign the pushed digest with cosign and the key in `cosign_private_key`, without a transparency log entry
+- `provenance` (boolean, default: `false`): create a GitHub artifact attestation with build provenance for the pushed digest and push it to the registry; the recommended proof that this workflow built the image; needs `id-token: write` and `attestations: write`
 - `aap_job_template` (string, default: `''`): numeric ID of the AAP job template to launch after a push
 - `aap_launch` (string, default: `{}`): JSON body of the launch request, e.g. `{"job_tags": "reload", "extra_vars": {"tag": "main"}}`
 - `aap_image_var` (string, default: `container_image_ref`): extra var that receives the pushed image by digest; empty adds none
@@ -250,6 +273,8 @@ jobs:
     image:
         permissions:
             contents: read
+            id-token: write       # provenance
+            attestations: write   # provenance
         uses: your-org/github-action-workflows/.github/workflows/container-image.yml@main
         # REGISTRY_PASSWORD, COSIGN_PRIVATE_KEY and COSIGN_PASSWORD are
         # environment secrets of the protected environment "registry",
@@ -274,6 +299,8 @@ jobs:
             push_environment: registry
             deploy_environment: aap
             sbom: true
+            provenance: true
+            # Optional: also sign with the team's cosign key.
             sign: true
             aap_job_template: ${{ github.ref_type == 'branch' && '123' || '' }}
             # The playbook deploys extra_vars.container_image_ref (image@sha256:...).
