@@ -109,11 +109,11 @@ Secret scanning:
 - Each finding is listed as an error annotation and in the job summary with rule, file, line, commit (for commit scans) and fingerprint.
 - These scans catch secrets leaked by mistake; code under test that wants to leak a secret can always do so in other ways (see "Secrets in Molecule jobs").
 
-Configuration in the calling repository (at the repository root, read from the checked-out commit):
+Configuration in the calling repository, at the repository root. Commit scans of `pull_request` and `merge_group` events read it from the base commit, so a pull request cannot allowlist its own leak: changes to these files take effect after the merge. All other scans read it from the checked-out commit:
 
 - `.betterleaks.toml`, or `.gitleaks.toml` when there is none, replaces the built-in rules. Start it with `[extend]` and `useDefault = true` to keep them, and add filters for false positives (see the [betterleaks config docs](https://github.com/betterleaks/betterleaks/blob/v1.10.1/docs/config.md)). The workflow passes the file with `--config`; `BETTERLEAKS_CONFIG` and similar variables from the environment are ignored.
 - `.betterleaksignore`, or `.gitleaksignore`: one fingerprint per line to ignore a single finding. Copy it from the job summary; commit scans give `<commit>:<file>:<rule>:<line>`, the tarball and report scans `<file>:<rule>:<line>` relative to the unpacked collection or the report directory.
-- A `betterleaks:allow` (or `gitleaks:allow`) comment on the line also ignores a finding.
+- Inline `betterleaks:allow` and `gitleaks:allow` comments are not honoured in any scan (`--ignore-gitleaks-allow`): a pull request could hide its own leak with one. Use the ignore file or a config filter instead.
 - These files can hide findings, so treat changes to them like code changes (e.g. with `CODEOWNERS`). `secret-scan` warns when the scanned commits change one of them.
 
 Publishing:

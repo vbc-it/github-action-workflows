@@ -60,7 +60,7 @@ Run from repository root unless noted otherwise.
   - Keep changeset selection (`dorny/paths-filter`, which needs the caller's token and checkout credentials) in `changes`, and everything that runs caller code (`uv sync`, `molecule list`) in `discover` with `contents: read` and `persist-credentials: false`.
   - Deduplicate discovered role/scenario pairs before matrix fan-out.
 - Final `check` job is used for branch protection and must aggregate upstream status.
-- Every artifact upload and every publish of the reusable workflows is preceded by a betterleaks scan of exactly that content (the `scan.sh` written by the `install-betterleaks` step), and a finding fails the job before the upload. Scans always use `--redact` and never `--validation`.
+- Every artifact upload and every publish of the reusable workflows is preceded by a betterleaks scan of exactly that content (the `scan.sh` written by the `install-betterleaks` step), and a finding fails the job before the upload. Scans always use `--redact` and never `--validation`. Commit scans of `pull_request` and `merge_group` read the config and ignore files from the base commit, and commit scans run through a directory whose `.git` file points at the checkout's git dir (betterleaks otherwise also reads `.betterleaksignore` from the scanned repository root), so a pull request cannot allowlist its own leak. All scans use `--ignore-gitleaks-allow`.
 
 ## Common Pitfalls
 

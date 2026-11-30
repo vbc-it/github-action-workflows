@@ -329,7 +329,9 @@ jobs:
           {{- "\x1f" }}{{ template "e" .Commit }}{{ "\x1f" }}{{ template "e" .Fingerprint }}{{ "\n" }}
           {{- end }}
           TEMPLATE
-          "$here/betterleaks" "$@" ${config[@]+"${config[@]}"} --gitleaks-ignore-path "$repo" \
+          # Inline betterleaks:allow comments are ignored: a pull request could
+          # otherwise hide its own leak with one.
+          "$here/betterleaks" "$@" ${config[@]+"${config[@]}"} --gitleaks-ignore-path "$repo" --ignore-gitleaks-allow \
             --no-banner --no-color --redact --exit-code 3 --report-format template --report-template "$template" --report-path "$report"
           rc=$?
           findings=()
@@ -421,16 +423,39 @@ jobs:
             echo "No new commits to scan for secrets." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # The scan reads these files from the checked-out commit, so changes
-          # to them in the scanned commits can hide findings.
-          changed=$(git log --format= --name-only "${range[@]}" -- \
-            .betterleaks.toml .gitleaks.toml .betterleaksignore .gitleaksignore | sort -u | paste -sd' ' -)
-          if [[ -n "$changed" ]]; then
+          files=(.betterleaks.toml .gitleaks.toml .betterleaksignore .gitleaksignore)
+          config_dir="$GITHUB_WORKSPACE"
+          changed=$(git log --format= --name-only "${range[@]}" -- "${files[@]}" | sort -u | paste -sd' ' -)
+          if [[ "$GITHUB_EVENT_NAME" != push ]]; then
+            # A pull request or merge group must not allowlist its own leak:
+            # the config and ignore files come from the base commit.
+            config_dir="$RUNNER_TEMP/secret-scan-config"
+            rm -rf "$config_dir"
+            mkdir -p "$config_dir"
+            for f in "${files[@]}"; do
+              if git cat-file -e "${base}:$f" 2> /dev/null; then
+                git show "${base}:$f" > "$config_dir/$f"
+              fi
+            done
+            if [[ -n "$changed" ]]; then
+              msg="These commits change ${changed}; the change takes effect only after merge, review it since it can hide findings"
+              echo "::warning title=Secret scan configuration changed::${msg}"
+            fi
+          elif [[ -n "$changed" ]]; then
+            # Read from the checked-out commit, so the change already applies.
             echo "::warning title=Secret scan configuration changed::These commits change ${changed}; review that change, it can hide findings"
           fi
           git log --oneline "${range[@]}"
-          exec "$scan" "$GITHUB_WORKSPACE" "$count new commit(s)" \
-            git --log-opts "--full-history --diff-filter=tuxdb ${range[*]}" .
+          # betterleaks also reads .betterleaksignore from the root of the
+          # scanned repository, whatever --gitleaks-ignore-path says. The commits
+          # are scanned through a directory whose .git only points at the
+          # checkout's git dir, so only the files of config_dir apply.
+          git_dir="$RUNNER_TEMP/secret-scan-git"
+          rm -rf "$git_dir"
+          mkdir -p "$git_dir"
+          echo "gitdir: $(git rev-parse --absolute-git-dir)" > "$git_dir/.git"
+          exec "$scan" "$config_dir" "$count new commit(s)" \
+            git --log-opts "--full-history --diff-filter=tuxdb ${range[*]}" "$git_dir"
 
   ansible-lint:
     needs: validate-release
