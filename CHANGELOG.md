@@ -17,6 +17,26 @@ commit shown on the release page), not the SHA of `main` before the release comm
 
 ## [Unreleased]
 
+### Added
+
+- `container-image`: `image_scan_base_layers` input (default `false`) to scan the layers
+  of the base image too (#60).
+
+### Fixed
+
+- `container-image`: the image scan no longer fails callers on example credentials in
+  their base image's layers, such as documentation and test suites of an application
+  base image (#60). It now leaves out the leading layers of the built image that equal
+  all layers (by `rootfs.diff_ids`) of an image BuildKit pulled for the build. Layers the
+  build creates stay scanned, also those copied from a builder stage (`COPY --from`) or
+  of a final stage `FROM` a builder stage, and so do the image config and the SBOM. When
+  the base image cannot be determined, every layer is scanned as before. Not a breaking
+  change: no caller has to change its workflow, and allowlists for base image paths can
+  be removed.
+- README: the first pull request that adds `.betterleaks.toml` fails its own scan by
+  design, because pull requests read the allowlist from their base commit; a maintainer
+  merges it, and later pull requests use it (#60).
+
 ## [v2.0.0] - 2026-11-30
 
 First release since v1.1.0. It hardens `ansible-collection` (#12, #13, #19, #20, #31 to
