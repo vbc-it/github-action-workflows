@@ -131,8 +131,8 @@ it from `@main` before #48.
     `git`, `curl`, `tar`, `sha256sum`, `jq` and access to `github.com`; with `sbom` also
     `curl`, `tar`, `sha256sum`, `jq` and access to `github.com`.
   - `push_runner` (default: `platform`): `skopeo` with `--digestfile`,
-    `--preserve-digests` and the `docker-daemon:` transport by image ID (#48 names
-    skopeo 1.12 as the minimum; tested with 1.25.2), `curl` and `jq`; with `sign` access
+    `--preserve-digests` and the `docker-daemon:` transport by image ID (tested with
+    skopeo 1.25.2), `curl` and `jq`; with `sign` access
     to `github.com`, with `provenance` access to the GitHub API and Sigstore (#23, #48).
 
 #### Caller permissions per feature
