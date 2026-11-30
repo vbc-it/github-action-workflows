@@ -45,8 +45,6 @@ jobs:
       molecule_base_config: tests/ansible_collections/legacy_collection/resources/molecule-base.yml
       ansible_config: tests/ansible_collections/legacy_collection/resources/ansible.cfg
 
-  # Unit tests of the changes and discover step scripts, including the cases
-  # that must fail discover (which a call of the reusable workflow cannot assert).
   # Tests of the secret scan step scripts of container-image, including a
   # leaking image and pull requests that try to allowlist their own leak (cases
   # that must fail the build, which a call of the reusable workflow cannot assert
@@ -64,9 +62,12 @@ jobs:
         with:
           version: "0.13.9"
 
-      - name: Run secret scan tests
+      - name: Run container-image secret scan tests
         run: tests/secret_scan/test_secret_scan.sh
 
+  # Unit tests of the changes and discover step scripts, including the cases
+  # that must fail discover (which a call of the reusable workflow cannot assert),
+  # of the scenario lock and of the ansible-collection secret scans.
   discover-logic:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -92,6 +93,12 @@ jobs:
         env:
           PYTHON: tests/ansible_collections/legacy_collection/.venv/bin/python
         run: tests/lock/test_lock.sh
+
+      # Downloads and verifies betterleaks with the workflow's install step.
+      - name: Run ansible-collection secret scan tests
+        env:
+          PYTHON: tests/ansible_collections/legacy_collection/.venv/bin/python
+        run: tests/secret_scan/test_ansible_collection.sh
 
   # Two jobs of one run take the same lock through the real GitHub API, as two
   # calls of the workflow (different PLATFORM); the check job proves they held
@@ -169,6 +176,9 @@ jobs:
       collection-path: tests/ansible_collections/native_collection
       force_all_roles: true
       molecule_max_parallel: 2
+      # The other calls scan the commits of this repository; check passes
+      # with secret-scan skipped.
+      secret_scan: false
 
   container-image:
     uses: ./.github/workflows/container-image.yml

@@ -31,8 +31,10 @@ Run from repository root unless noted otherwise.
   - `cd tests/ansible_collections/native_collection && uv run molecule list -f yaml`
 - Discover step unit tests (needs bash 4+, jq and both fixtures synced):
   - `tests/discover/test_discover.sh`
-- Secret scan step tests (needs git, jq, docker, skopeo and uv; `BETTERLEAKS=<path>` uses a local betterleaks, e.g. on macOS):
+- container-image secret scan step tests (needs git, jq, docker, skopeo and uv; `BETTERLEAKS=<path>` uses a local betterleaks, e.g. on macOS):
   - `tests/secret_scan/test_secret_scan.sh`
+- ansible-collection secret scan step tests (bash 4+, git, jq, PyYAML; outside Linux set `BETTERLEAKS_BIN` to a betterleaks 1.10.1 binary):
+  - `PYTHON=tests/ansible_collections/legacy_collection/.venv/bin/python tests/secret_scan/test_ansible_collection.sh`
 - Lock job and Molecule plan tests against a mock GitHub API (needs bash 4+, curl, jq, PyYAML):
   - `PYTHON=tests/ansible_collections/legacy_collection/.venv/bin/python tests/lock/test_lock.sh`
 
@@ -46,7 +48,7 @@ Run from repository root unless noted otherwise.
 
 ## Important CI Behavior To Preserve
 
-- Job order: `pre-commit`, `ansible-lint`, `sanity`, `changes` and `build` (when `build_collection`) all start after `validate-release` and run in parallel; `discover` (`contents: read`) runs after `changes`; `molecule` (unlocked scenarios, `contents: read`) and `molecule-lock` run after `discover`; `molecule-locked` (scenarios in `molecule_lock_scenarios`, `contents: read`) runs after `molecule-lock`, and `molecule-unlock` (`always()`) after `molecule-locked`. Only `changes` and the two lock jobs keep the caller's token, and they run no repository code (no `uv`, Molecule or pre-commit); `check` needs all of them; on tag runs with publishing enabled, `build-collection` (GitHub-hosted, no secrets) runs after `check`, and `publish-automationhub` (artifact only, in the caller's environment) runs after `build-collection`.
+- Job order: `pre-commit`, `secret-scan` (when `secret_scan`; `contents: read`, no secrets), `ansible-lint`, `sanity`, `changes` and `build` (when `build_collection`) all start after `validate-release` and run in parallel; `discover` (`contents: read`) runs after `changes`; `molecule` (unlocked scenarios, `contents: read`) and `molecule-lock` run after `discover`; `molecule-locked` (scenarios in `molecule_lock_scenarios`, `contents: read`) runs after `molecule-lock`, and `molecule-unlock` (`always()`) after `molecule-locked`. Only `changes` and the two lock jobs keep the caller's token, and they run no repository code (no `uv`, Molecule or pre-commit); `check` needs all of them; on tag runs with publishing enabled, `build-collection` (GitHub-hosted, no secrets) runs after `check`, and `publish-automationhub` (artifact only, in the caller's environment) runs after `build-collection`.
 - `validate-release` refuses tag runs with `publish_to_automationhub` that would not test all roles (`test_all_roles_on_tag` and `force_all_roles` false) unless `allow_untested_publish`; keep its condition in sync with the `changes` job's "Set test scope" step.
 - Sanity matrix comes from the `sanity_ansible_versions` input (default `stable-2.16`, `stable-2.17`, `stable-2.18`).
 - All actions, including first-party `actions/*`, are pinned to release commit SHAs with a `# vX.Y.Z` comment. The repository setting "require SHA pinning" enforces this, so a tag reference fails the run.
@@ -58,6 +60,7 @@ Run from repository root unless noted otherwise.
   - Keep changeset selection (`dorny/paths-filter`, which needs the caller's token and checkout credentials) in `changes`, and everything that runs caller code (`uv sync`, `molecule list`) in `discover` with `contents: read` and `persist-credentials: false`.
   - Deduplicate discovered role/scenario pairs before matrix fan-out.
 - Final `check` job is used for branch protection and must aggregate upstream status.
+- Every artifact upload and every publish of the reusable workflows is preceded by a betterleaks scan of exactly that content (the `scan.sh` written by the `install-betterleaks` step), and a finding fails the job before the upload. Scans always use `--redact` and never `--validation`.
 
 ## Common Pitfalls
 
