@@ -145,7 +145,7 @@ Builds one container image from a Dockerfile with `docker build --pull`, pushes 
 
 - `build` runs on `platform` with `contents: read` and no secrets except `build_secrets`. With `secret_scan` (default) it scans the source for leaked secrets before the build and the built image before anything is uploaded (see below). It builds the image and, when `push: true`, exports it by the image ID that `docker build --iidfile` wrote (not by its local tag, which another job on the same daemon could retag) to an OCI archive and uploads it as a workflow artifact (`container-image-<run>-<attempt>-<hash>`, kept for one day). The manifest digest is fixed at this point and passed on as a job output.
 - `push` runs on `push_runner` in the `push_environment` environment, only when `push: true`. It checks out nothing and runs no code from the repository: it downloads the archive by artifact ID, checks that its manifest digest is the one `build` reported, logs in and copies it with `skopeo copy --preserve-digests`. The first tag is pushed from the archive and every further tag is copied from that manifest digest in the registry; the job fails if a tag ends up with another digest. The digest is written to the job summary and returned as the `digest` and `image_ref` outputs. With `sign` and `provenance` it then signs and attests that digest (see below).
-- `deploy` runs on `push_runner` in the `deploy_environment` environment, only after a push and only when `aap_job_template` is set. It launches the template with `aap_launch` as request body, with the pushed image by digest added to `extra_vars` (see `aap_image_var`), and fails unless the AAP job ends as `successful`. curl reads the AAP credentials as a config from a pipe, so they never appear in process arguments on the runner host.
+- `deploy` runs on `push_runner` in the `deploy_environment` environment, only after a push and only when `aap_job_template` is set. It launches the template with `aap_launch` as request body, with the pushed image by digest added to `extra_vars` (see `aap_image_var`), and fails unless the AAP job ends as `successful`. Right after the launch it prints the job ID and the link to its output to the log and as a notice, and returns them as the `aap_job_id` and `aap_job_url` outputs; with `aap_job_output: true` it also prints the job's output to the log while the job runs. curl reads the AAP credentials as a config from a pipe, so they never appear in process arguments on the runner host.
 
 Other behaviour:
 
@@ -298,6 +298,7 @@ Inputs:
 - `aap_image_var` (string, default: `container_image_ref`): extra var that receives the pushed image by digest; empty adds none
 - `aap_url` (string, default: `https://tower.vbc.ac.at`)
 - `aap_timeout_minutes` (number, default: `60`)
+- `aap_job_output` (boolean, default: `false`): print the output of the AAP job to the log as it arrives, polled with the job status every 15 seconds and once more after the job has finished. Fetching it can fail without failing the job (a warning), and a warning also says when AAP had not stored all events about a minute after the job finished; the job status alone decides. **The output can contain internal host names, addresses and any value a task does not hide with `no_log`, and everyone who can read the calling repository can read its Actions logs (everyone, for a public repository).** Lines starting with `::` in the output are not run as workflow commands.
 
 Secrets:
 
@@ -310,6 +311,8 @@ Outputs:
 
 - `digest`: manifest digest of the pushed image, e.g. `sha256:...`; empty when `push: false`
 - `image_ref`: `<registry>/<namespace>/<image>@<digest>`; empty when `push: false`
+- `aap_job_id`: ID of the launched AAP job; empty when no job was launched
+- `aap_job_url`: `<aap_url>/execution/jobs/playbook/<id>/output`; empty when no job was launched
 - `secret_scan_rules`: space-separated betterleaks rule IDs that the secret scan found (set even though `build` fails); empty when it found nothing
 
 Example (see "How to use" for `<full-sha>`):

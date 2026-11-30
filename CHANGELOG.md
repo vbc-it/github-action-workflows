@@ -19,6 +19,11 @@ commit shown on the release page), not the SHA of `main` before the release comm
 
 ### Added
 
+- `container-image`: the `deploy` job prints the AAP job ID and the link to its output
+  to the log and as a notice right after the launch, and returns them as the new
+  workflow outputs `aap_job_id` and `aap_job_url`. The new input `aap_job_output`
+  (default `false`) prints the job's output to the log while it runs; it can expose
+  internal host names and values a task does not hide with `no_log` (#62).
 - `container-image`: `image_scan_base_layers` input (default `false`) to scan the layers
   of the base image too (#60).
 
