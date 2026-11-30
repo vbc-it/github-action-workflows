@@ -277,8 +277,11 @@ for fixture in clean leak; do
   skopeo copy --quiet "docker-daemon:$(cat "$work/iid-$fixture")" "oci-archive:$work/archive-$fixture/image.tar"
 done
 
-# Lets skopeo in the image scan read the local registry over http.
-registries_conf="$work/registries.conf"
+# Lets skopeo in the image scan read the local registry over http. Ubuntu's
+# skopeo 1.13 ignores CONTAINERS_REGISTRIES_CONF but reads the file in HOME.
+skopeo_home="$work/skopeo-home"
+registries_conf="$skopeo_home/.config/containers/registries.conf"
+mkdir -p "${registries_conf%/*}"
 : > "$registries_conf"
 
 # image_scan <run name> <fixture> <scan dir with the collected config> <workspace> [VAR=value...]
@@ -287,7 +290,7 @@ image_scan() {
   shift 4
   run_step image-scan "$ws" "$name" SCAN_DIR="$scan_dir" ARCHIVE_DIR="$work/archive-$fixture" SBOM=false SBOM_DIR= \
     BUILD_METADATA_FILE="$work/meta-$fixture.json" SCAN_BASE_LAYERS=false \
-    CONTAINERS_REGISTRIES_CONF="$registries_conf" "$@"
+    HOME="$skopeo_home" CONTAINERS_REGISTRIES_CONF="$registries_conf" "$@"
 }
 image_scan image-clean clean "$work/scan-push-leak" "$work/plain/push"
 expect image-clean 0 ""
@@ -327,7 +330,7 @@ docker build --load --quiet --file tests/container_image_base/Dockerfile --tag "
   tests/container_image_base > /dev/null
 images+=("$base_tag")
 docker push --quiet "$base_tag" > /dev/null
-base_digest=$(CONTAINERS_REGISTRIES_CONF="$registries_conf" skopeo inspect --raw "docker://$base_tag" | sha256sum | cut -c1-64)
+base_digest=$(HOME="$skopeo_home" CONTAINERS_REGISTRIES_CONF="$registries_conf" skopeo inspect --raw "docker://$base_tag" | sha256sum | cut -c1-64)
 base="127.0.0.1:${port}/base@sha256:${base_digest}"
 base_token=$(docker run --rm "$base_tag" cat /usr/share/doc/example-app/example.env | sed -n 's/^OP_SERVICE_ACCOUNT_TOKEN=//p')
 tokens+=("$base_token")
