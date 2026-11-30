@@ -1,0 +1,9 @@
+# Settings for Archon's bundled SDLC pack (archon-ship and the blocks it runs).
+# Runs read this file from their own checkout, so it must be committed.
+settings:
+  # test-self on the pull request is the full validation.
+  ci: forge
+  # Only used by the SDLC queues, which this repository does not run: ask a
+  # maintainer before launching a build or merging, should anyone run them.
+  build_lane: manual
+  merge_lane: manual

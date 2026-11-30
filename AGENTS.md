@@ -38,6 +38,21 @@ Run from repository root unless noted otherwise.
 - Lock job and Molecule plan tests against a mock GitHub API (needs bash 4+, curl, jq, PyYAML):
   - `PYTHON=tests/ansible_collections/legacy_collection/.venv/bin/python tests/lock/test_lock.sh`
 
+## Developing With Archon
+
+[Archon](https://github.com/coleam00/Archon) workflow `gaw-ship` (`.archon/workflows/gaw/ship/`) takes an issue or request to a reviewed, ready pull request through Archon's bundled `archon-ship`, then runs the local checks above (`uv sync`, `pre-commit run -a`, the discover and lock tests) at the pull request's head:
+
+```bash
+archon workflow run gaw-ship --branch fix/<topic> "Implement issue #<n>" --detach
+archon workflow get <run-id> --json   # outcome succeeded = delivered and verified locally
+```
+
+- The run never merges, tags or releases; review and merge stay on GitHub.
+- A ready pull request with outcome `failed` was delivered but its local checks failed. The logs are under the run's artifacts in `local-gate/`.
+- Operator prerequisites: Archon 0.17.1 or later with `archon doctor` green (a provider added with `archon provider add <provider>` and set as default), the GitHub forge plugin (`archon plugin add coleam00/Archon/plugins/forge-github`, then `archon forge check`), and `gh`, `jq`, `curl`, `uv`, `pre-commit` and a bash 4 or later installed. The `preflight` node names anything missing before the first model call.
+- Project policy for triage and review is in `.archon/sdlc/policy/`; SDLC pack settings are in `.archon/packs/sdlc.yaml`.
+- After changing the workflow: `archon validate workflows gaw-ship` and `archon workflow test gaw-ship`.
+
 ## Repository Conventions
 
 - Keep reusable workflow behavior centralized in [ansible-collection workflow](.github/workflows/ansible-collection.yml); avoid duplicating logic in callers.
