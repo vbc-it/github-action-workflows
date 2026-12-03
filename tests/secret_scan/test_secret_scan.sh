@@ -309,6 +309,14 @@ check_redacted image-leak "$work/scan-pr-self-allowlist"
 image_scan image-base-allowlist leak "$work/scan-pr-base-allowlist" "$work/baseallow/pr"
 expect image-base-allowlist 0 ""
 
+docker build --load --quiet --metadata-file "$work/meta-duplicate.json" --iidfile "$work/iid-duplicate" \
+  tests/container_image_duplicate_layer > /dev/null
+images+=("$(cat "$work/iid-duplicate")")
+mkdir -p "$work/archive-duplicate"
+skopeo copy --quiet "docker-daemon:$(cat "$work/iid-duplicate")" "oci-archive:$work/archive-duplicate/image.tar"
+image_scan image-duplicate-layer duplicate "$work/scan-push-leak" "$work/plain/push" SCAN_BASE_LAYERS=true
+expect image-duplicate-layer 0 ""
+
 # 6. A base image with a fake token, pulled by digest from a local registry.
 # The port is chosen here: Docker Desktop's daemon cannot push to a host port
 # that docker picked (-p 127.0.0.1::5000).
