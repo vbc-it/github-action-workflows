@@ -635,6 +635,7 @@ jobs:
           fi
 
           index=0
+          declare -A moved=()
           while IFS=$'\t' read -r media_type digest; do
             index=$((index + 1))
             case "$media_type" in
@@ -643,10 +644,11 @@ jobs:
               *.tar+zstd|*.tar.zstd) extension=tar.zst ;;
               *) echo "Cannot scan layer ${digest} of type ${media_type}." >&2; exit 1 ;;
             esac
-            if [[ "$index" -le "$skip" ]]; then
+            if [[ "$index" -le "$skip" || -n "${moved[$digest]:-}" ]]; then
               continue
             fi
             mv "$(blob "$digest")" "${target}/layer-${index}.${extension}"
+            moved[$digest]=1
           done < <(jq -r '.layers[] | [.mediaType, .digest] | @tsv' "$manifest")
           if [[ "$index" -eq 0 || "$index" -ne "$(jq '.layers | length' "$manifest")" ]]; then
             echo "Could not read the layers of the image archive." >&2

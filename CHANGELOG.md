@@ -22,6 +22,11 @@ commit shown on the release page), not the SHA of `main` before the release comm
 - `container-image`: `target` input (default `''`) to build one stage of a multi-stage
   Dockerfile, like `docker build --target`.
 
+### Fixed
+
+- `container-image`: the image scan no longer fails with `mv: cannot stat` on an image that
+  lists the same layer digest more than once; such a layer is scanned once.
+
 ## [v2.1.0] - 2026-11-30
 
 `container-image` no longer fails callers on example credentials in their base image (#60)
