@@ -1,5 +1,5 @@
 # Pinned by digest; Dependabot (docker ecosystem) keeps the tag and digest current.
-FROM busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+FROM busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec AS image
 
 ARG GREETING
 LABEL greeting="${GREETING}"
@@ -12,3 +12,6 @@ RUN --mount=type=secret,id=fixture_secret,required=true \
     "0248f56577e62962fd6ae2f4d93b4ae9323f4976469d53ffa6953d3bd0f1664d"
 
 COPY Dockerfile /Dockerfile
+
+FROM image AS without-target
+RUN false

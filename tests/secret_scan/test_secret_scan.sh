@@ -258,7 +258,7 @@ check_redacted dispatch-leak "$work/scan-dispatch-leak"
 
 # 5. Image scan of the fixtures.
 printf 'fixture-value' > "$work/fixture_secret"
-docker build --load --quiet --file tests/container_image/Dockerfile --build-arg GREETING=hello \
+docker build --load --quiet --file tests/container_image/Dockerfile --target image --build-arg GREETING=hello \
   --secret "id=fixture_secret,src=$work/fixture_secret" --metadata-file "$work/meta-clean.json" \
   --iidfile "$work/iid-clean" tests/container_image > /dev/null
 images+=("$(cat "$work/iid-clean")")
