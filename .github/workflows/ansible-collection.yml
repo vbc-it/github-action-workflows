@@ -482,14 +482,14 @@ jobs:
 
       - name: Run ansible-lint (with requirements)
         if: steps.check-requirements.outputs.has-requirements == 'true'
-        uses: ansible/ansible-lint@b74fb6f73d234bf92672372cb1c10768e4018d16 # v26.11.0
+        uses: ansible/ansible-lint@b5609548ec49df35aabb89b6cb71de8f398cd195 # v26.11.1
         with:
           working_directory: ${{ inputs.collection-path }}
           requirements_file: "requirements.yml"
 
       - name: Run ansible-lint (without requirements)
         if: steps.check-requirements.outputs.has-requirements == 'false'
-        uses: ansible/ansible-lint@b74fb6f73d234bf92672372cb1c10768e4018d16 # v26.11.0
+        uses: ansible/ansible-lint@b5609548ec49df35aabb89b6cb71de8f398cd195 # v26.11.1
         with:
           working_directory: ${{ inputs.collection-path }}
 
