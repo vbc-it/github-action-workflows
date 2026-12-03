@@ -37,6 +37,11 @@ on:
         required: false
         default: 'Dockerfile'
         type: string
+      target:
+        description: 'Stage of a multi-stage Dockerfile to build; empty builds the last stage'
+        required: false
+        default: ''
+        type: string
       build_args:
         description: 'Newline-separated KEY=VALUE build arguments; they are visible in the image history, use build_secrets for credentials'
         required: false
@@ -417,6 +422,7 @@ jobs:
         env:
           CONTEXT: ${{ inputs.context }}
           DOCKERFILE: ${{ inputs.dockerfile }}
+          TARGET: ${{ inputs.target }}
           BUILD_ARGS: ${{ inputs.build_args }}
           BUILD_SECRETS: ${{ secrets.build_secrets }}
           PUSH: ${{ inputs.push }}
@@ -451,6 +457,9 @@ jobs:
           # Another job on a shared docker daemon could have poisoned the build cache.
           if [[ "$PUSH" == "true" ]]; then
             arguments+=(--no-cache)
+          fi
+          if [[ -n "$TARGET" ]]; then
+            arguments+=(--target "$TARGET")
           fi
           while IFS= read -r build_arg; do
             if [[ -n "$build_arg" ]]; then

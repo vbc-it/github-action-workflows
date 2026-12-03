@@ -194,6 +194,7 @@ jobs:
       image: container-image-fixture
       context: tests/container_image
       dockerfile: tests/container_image/Dockerfile
+      target: image
       build_args: |
         GREETING=hello
       # Exports the image as an OCI archive and runs syft without pushing.

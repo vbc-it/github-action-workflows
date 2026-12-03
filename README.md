@@ -281,6 +281,7 @@ Inputs:
 - `ref` (string, default: ref of the run): branch, tag or commit of the calling repository to build, e.g. an existing git tag chosen in a `workflow_dispatch` run. With `ref` set, `push: true` requires explicit `tags`, because the run's ref name would label a different commit
 - `context` (string, default: `.`): build context, relative to the repository root
 - `dockerfile` (string, default: `Dockerfile`): relative to the repository root
+- `target` (string, default: `''`): stage of a multi-stage Dockerfile to build, like `docker build --target`; empty builds the last stage. Build one stage per call, e.g. with a matrix over `image` and `target`
 - `build_args` (string, default: `''`): newline-separated `KEY=VALUE` build arguments; visible in the image history, never use them for credentials
 - `tags` (string, default: branch or tag name): newline-separated tags to push
 - `push` (boolean, default: `false`)
