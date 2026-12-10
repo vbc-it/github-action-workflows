@@ -23,11 +23,28 @@ commit shown on the release page), not the SHA of `main` before the release comm
   entry) for Dependabot pull requests of the listed update types, patch and minor by default.
 - `container-image`: `target` input (default `''`) to build one stage of a multi-stage
   Dockerfile, like `docker build --target`.
+- `container-image`: `pull_registry_username` input and `pull_registry_password` secret
+  for a read-only robot account that `build` uses to pull private base images from
+  `registry` (e.g. `FROM quay.vbc.ac.at/it/nginx`), which failed with `401 UNAUTHORIZED`.
+  It is kept in a docker config of its own and removed at the end of the job.
+
+### Changed
+
+- `container-image`: the image scan no longer reports files that packages install in
+  every image (`usr/share/{doc,man,info,licenses}/`, `doc/` and `docs/` below `usr/`,
+  `usr/share/misc/magic.mgc`, `etc/ssl/private/ssl-cert-snakeoil.key`) and leaves out the
+  rule `generic-credential-uri` like the other `generic-*` rules. Repositories can drop
+  such entries from their `.betterleaks.toml`; its own allowlists still apply.
+- README: the caller example also runs on `merge_group` and pushes only on `push`; the
+  Dependabot example checks this repository daily, without cooldown, in one group.
 
 ### Fixed
 
 - `container-image`: the image scan no longer fails with `mv: cannot stat` on an image that
   lists the same layer digest more than once; such a layer is scanned once.
+- `container-image`: on `merge_group`, the secret scans read the allowlists from the base
+  commit of the merge group, so a pull request cannot allowlist its own leak in the merge
+  queue either.
 
 ## [v2.1.0] - 2026-11-30
 

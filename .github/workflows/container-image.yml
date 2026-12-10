@@ -22,6 +22,13 @@ on:
         required: false
         default: ''
         type: string
+      pull_registry_username:
+        description: >-
+          Read-only robot account on registry that the build uses to pull private base images (FROM
+          registry/namespace/...); with secrets.pull_registry_password. Never give it write access
+        required: false
+        default: ''
+        type: string
       ref:
         description: 'Branch, tag or commit of the calling repository to build; defaults to the ref of the run'
         required: false
@@ -167,6 +174,9 @@ on:
       registry_password:
         description: 'Password of registry_username; required when push is true'
         required: false
+      pull_registry_password:
+        description: 'Password of pull_registry_username, a read-only robot account'
+        required: false
       aap_username:
         description: 'AAP account with execute permission on aap_job_template'
         required: false
@@ -200,8 +210,8 @@ on:
 
 jobs:
 
-  # Builds the caller's Dockerfile without any registry or AAP credentials and
-  # hands the image to the push job as an OCI archive artifact.
+  # Builds the caller's Dockerfile without push or AAP credentials (only the optional
+  # read-only pull account) and hands the image to the push job as an OCI archive artifact.
   build:
     runs-on: ${{ inputs.platform }}
     timeout-minutes: 120
@@ -243,6 +253,11 @@ jobs:
                   scope=push
                 fi
                 ;;
+              merge_group)
+                # The allowlists come from the base commit of the merge group, which can be
+                # several queued commits below HEAD; the source scan still covers the tree.
+                depth=0
+                ;;
             esac
           fi
           echo "fetch-depth=${depth}" >> "$GITHUB_OUTPUT"
@@ -269,6 +284,7 @@ jobs:
             echo "SBOM_DIR=${RUNNER_TEMP}/sbom-${build}"
             echo "SECRETS_DIR=${RUNNER_TEMP}/build-secrets-${build}"
             echo "SCAN_DIR=${RUNNER_TEMP}/secret-scan-${build}"
+            echo "PULL_AUTH_DIR=${RUNNER_TEMP}/pull-auth-${build}"
           } >> "$GITHUB_ENV"
 
       # betterleaks is downloaded from its GitHub release and checked against pinned
@@ -298,9 +314,11 @@ jobs:
 
       # A pull request must not be able to allowlist its own findings, so on
       # pull_request the allowlists come from the base commit (the first parent of
-      # the merge commit), not from the pull request. Other runs build a pushed or
-      # chosen ref and read them from the checked-out commit. Inline
-      # betterleaks:allow comments are ignored for the same reason.
+      # the merge commit) and on merge_group from the base commit of the group, not
+      # from the pull request. Other runs build a pushed or chosen ref and read them
+      # from the checked-out commit. Inline betterleaks:allow comments are ignored
+      # for the same reason. A repository adds its first allowlist in a pull request
+      # of its own, merged before the one whose findings it allowlists.
       - name: Collect the secret scan allowlists
         id: scan-config
         if: ${{ inputs.secret_scan }}
@@ -319,6 +337,15 @@ jobs:
             else
               source=none
               echo "HEAD is not the merge commit of the pull request; using no allowlists." >&2
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == "merge_group" && -z "$BUILD_REF" ]]; then
+            base=$(jq -r '.merge_group.base_sha // ""' "$GITHUB_EVENT_PATH")
+            if [[ "$base" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${base}^{commit}" 2> /dev/null; then
+              source="$base"
+              what="the base commit ${source:0:12} of the merge group"
+            else
+              source=none
+              echo "The base commit of the merge group is not in the checkout; using no allowlists." >&2
             fi
           fi
           read_file() {
@@ -418,6 +445,33 @@ jobs:
           jq -r '.[] | "::error::Secret (\(.RuleID)) in \(.File) line \(.StartLine) \(.Commit // "" | .[0:12])"' "$report"
           exit 1
 
+      # The only registry credential of the build job: a read-only account for private
+      # base images. It goes to a docker config of its own, used by docker build and by
+      # skopeo in the image scan, and is removed with the other build files; the shared
+      # ~/.docker of the runner is not touched.
+      - name: Log in to pull private base images
+        if: ${{ inputs.pull_registry_username != '' }}
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          PULL_USERNAME: ${{ inputs.pull_registry_username }}
+          PULL_PASSWORD: ${{ secrets.pull_registry_password }}
+        run: |
+          if [[ -z "$PULL_PASSWORD" ]]; then
+            echo "pull_registry_username requires secrets.pull_registry_password." >&2
+            exit 1
+          fi
+          rm -rf "$PULL_AUTH_DIR"
+          install -d -m 700 "$PULL_AUTH_DIR"
+          # docker finds its CLI plugins (buildx) and builders in its config directory.
+          for name in cli-plugins buildx; do
+            if [[ -d "${DOCKER_CONFIG:-$HOME/.docker}/${name}" ]]; then
+              ln -s "${DOCKER_CONFIG:-$HOME/.docker}/${name}" "${PULL_AUTH_DIR}/${name}"
+            fi
+          done
+          printf '%s' "$PULL_PASSWORD" |
+            DOCKER_CONFIG="$PULL_AUTH_DIR" docker login --username "$PULL_USERNAME" --password-stdin "$REGISTRY"
+          echo "Base images are pulled from \`${REGISTRY}\` as \`${PULL_USERNAME}\`" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Build image
         env:
           CONTEXT: ${{ inputs.context }}
@@ -475,6 +529,9 @@ jobs:
             arguments+=(--metadata-file "$BUILD_METADATA_FILE")
           fi
 
+          if [[ -f "${PULL_AUTH_DIR}/config.json" ]]; then
+            export DOCKER_CONFIG="$PULL_AUTH_DIR"
+          fi
           docker build --pull \
             --file "$DOCKERFILE" \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
@@ -613,11 +670,14 @@ jobs:
               continue
             fi
             IFS=/ read -r os arch variant <<< "$platform"
-            platform_arguments=(--override-os "$os" --override-arch "$arch")
+            inspect_arguments=(--override-os "$os" --override-arch "$arch")
             if [[ -n "$variant" ]]; then
-              platform_arguments+=(--override-variant "$variant")
+              inspect_arguments+=(--override-variant "$variant")
             fi
-            if ! base_config=$(skopeo inspect --config --retry-times 3 "${platform_arguments[@]}" "docker://${name}@sha256:${digest}"); then
+            if [[ -f "${PULL_AUTH_DIR}/config.json" ]]; then
+              inspect_arguments+=(--authfile "${PULL_AUTH_DIR}/config.json")
+            fi
+            if ! base_config=$(skopeo inspect --config --retry-times 3 "${inspect_arguments[@]}" "docker://${name}@sha256:${digest}"); then
               echo "::warning::Could not read the layers of base image ${name}@sha256:${digest:0:12}; they are scanned."
               continue
             fi
@@ -658,17 +718,38 @@ jobs:
             cp "${SBOM_DIR}/sbom.spdx.json" "${target}/sbom.spdx.json"
           fi
 
-          # The generic-* rules flag example and test passwords in almost every base
-          # image and installed package (debconf.conf, openssl.cnf, docs, test suites);
-          # the image scan keeps only the rules for specific token formats.
+          # The generic-* rules flag example and test passwords and user:password@host
+          # URLs in almost every base image and installed package (debconf.conf,
+          # openssl.cnf, docs, test suites, vendored libraries); the image scan keeps
+          # only the rules for specific token formats.
           arguments=(--no-banner --no-color --redact --exit-code 99 --ignore-gitleaks-allow
             --report-format json --report-path "$report"
-            --disable-rule generic-api-key --disable-rule generic-password --disable-rule generic-username)
-          # The allowlists collected for the source scan; no ignore file, since the
+            --disable-rule generic-api-key --disable-rule generic-password --disable-rule generic-username
+            --disable-rule generic-credential-uri)
+          # The image scan config extends the allowlists collected for the source scan
+          # (or the default rules) with files that packages install in every image:
+          # documentation, man and info pages, the file(1) magic database and the
+          # snakeoil key that ssl-cert generates at install. [extend] keeps a repository
+          # config with the old [allowlist] table working. No ignore file, since the
           # image paths contain layer numbers.
+          image_config="${SCAN_DIR}/image-config.toml"
           if [[ -f "${SCAN_DIR}/config/config.toml" ]]; then
-            arguments+=(--config "${SCAN_DIR}/config/config.toml")
+            printf "[extend]\npath = '%s'\n" "${SCAN_DIR}/config/config.toml" > "$image_config"
+          else
+            printf '[extend]\nuseDefault = true\n' > "$image_config"
           fi
+          cat >> "$image_config" << 'TOML'
+
+          [[allowlists]]
+          description = "Files that packages install in every image (container-image workflow)"
+          paths = [
+            '''(?:^|/|!)usr/share/(?:doc|man|info|licenses)/''',
+            '''(?:^|/|!)usr/(?:[^/!]+/)*docs?/''',
+            '''(?:^|/|!)usr/share/misc/magic(?:\.mgc)?$''',
+            '''(?:^|/|!)etc/ssl/private/ssl-cert-snakeoil\.key$''',
+          ]
+          TOML
+          arguments+=(--config "$image_config")
           # Paths in the report are relative to the image, e.g. layer-3.tar.gz!etc/app.conf.
           status=0
           (cd "$target" && "$BETTERLEAKS" dir . "${arguments[@]}") || status=$?
@@ -715,11 +796,11 @@ jobs:
           path: ${{ env.SBOM_DIR }}/sbom.spdx.json
           if-no-files-found: error
 
-      - name: Remove local image, archive and build secrets
+      - name: Remove local image, archive, build secrets and pull credentials
         if: ${{ always() }}
         run: |
           docker image rm --force "$LOCAL_IMAGE" || true
-          rm -rf "$IMAGE_ID_FILE" "$BUILD_METADATA_FILE" "$ARCHIVE_DIR" "${ARCHIVE_DIR}.digest" "$SBOM_DIR" "$SECRETS_DIR" "$SCAN_DIR"
+          rm -rf "$IMAGE_ID_FILE" "$BUILD_METADATA_FILE" "$ARCHIVE_DIR" "${ARCHIVE_DIR}.digest" "$SBOM_DIR" "$SECRETS_DIR" "$SCAN_DIR" "$PULL_AUTH_DIR"
 
   # Runs no code from the calling repository: it only copies the archive that
   # build produced. The environment holds the registry password and is where
