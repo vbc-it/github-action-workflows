@@ -231,7 +231,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "ansible-core", specifier = ">=2.19.15" },
-    { name = "molecule", specifier = ">=26.11.0" },
+    { name = "molecule", specifier = ">=26.12.0" },
     { name = "molecule-plugins", extras = ["podman"], specifier = ">=26.11.0" },
 ]
 
@@ -371,7 +371,7 @@ wheels = [
 
 [[package]]
 name = "molecule"
-version = "26.11.0"
+version = "26.12.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ansible-compat" },
@@ -386,9 +386,9 @@ dependencies = [
     { name = "rich" },
     { name = "wcmatch" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/29/40/126b3198761054132f2ee59f89224428e7a10208b395d985d012c8b15d37/molecule-26.11.0.tar.gz", hash = "sha256:706bb3d9a34e1531cfe1cda294974aad4ccba70af3ecb2d434266e0df73b0c09", size = 4734709, upload-time = "2026-11-05T08:52:49.341Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/83/c7/27ff59f92bbae7ebd7549d0553edf93217909cba6562176450962c8039e6/molecule-26.12.0.tar.gz", hash = "sha256:da1121b573ca78643888ba79d73b2251fba7c1e6b038357972af4062fd987362", size = 4741517, upload-time = "2026-12-02T13:37:50.903Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/82/3a/8b36cd2a705f03e0cf506dbe3bf77c813588d41aae60e23e697fe821a484/molecule-26.11.0-py3-none-any.whl", hash = "sha256:5e48f66e97ce03ba1e9cfdf4a3667db499e960543c91bb62f530c6cd6337dd9b", size = 163665, upload-time = "2026-11-05T08:52:47.333Z" },
+    { url = "https://files.pythonhosted.org/packages/27/8f/7055cf365d812369bf7c5318948d184d10d78b8bfe4ee9d8259926572ab3/molecule-26.12.0-py3-none-any.whl", hash = "sha256:4dc536b27e5a44b8ff3fbbb56035402cbbd6cf16da8d96f03969b4d4b8985fde", size = 163665, upload-time = "2026-12-02T13:37:48.852Z" },
 ]
 
 [[package]]
