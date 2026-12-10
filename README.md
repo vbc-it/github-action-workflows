@@ -143,14 +143,14 @@ Caching:
 
 Builds one container image from a Dockerfile with `docker build --pull`, pushes it with `skopeo` and can launch an AAP job template afterwards. Three jobs keep the code of the calling repository away from the credentials:
 
-- `build` runs on `platform` with `contents: read` and no secrets except `build_secrets`. With `secret_scan` (default) it scans the source for leaked secrets before the build and the built image before anything is uploaded (see below). It builds the image and, when `push: true`, exports it by the image ID that `docker build --iidfile` wrote (not by its local tag, which another job on the same daemon could retag) to an OCI archive and uploads it as a workflow artifact (`container-image-<run>-<attempt>-<hash>`, kept for one day). The manifest digest is fixed at this point and passed on as a job output.
+- `build` runs on `platform` with `contents: read` and no secrets except `build_secrets` and the read-only `pull_registry_password`. With `secret_scan` (default) it scans the source for leaked secrets before the build and the built image before anything is uploaded (see below). It builds the image and, when `push: true`, exports it by the image ID that `docker build --iidfile` wrote (not by its local tag, which another job on the same daemon could retag) to an OCI archive and uploads it as a workflow artifact (`container-image-<run>-<attempt>-<hash>`, kept for one day). The manifest digest is fixed at this point and passed on as a job output.
 - `push` runs on `push_runner` in the `push_environment` environment, only when `push: true`. It checks out nothing and runs no code from the repository: it downloads the archive by artifact ID, checks that its manifest digest is the one `build` reported, logs in and copies it with `skopeo copy --preserve-digests`. The first tag is pushed from the archive and every further tag is copied from that manifest digest in the registry; the job fails if a tag ends up with another digest. The digest is written to the job summary and returned as the `digest` and `image_ref` outputs. With `sign` and `provenance` it then signs and attests that digest (see below).
 - `deploy` runs on `push_runner` in the `deploy_environment` environment, only after a push and only when `aap_job_template` is set. It launches the template with `aap_launch` as request body, with the pushed image by digest added to `extra_vars` (see `aap_image_var`), and fails unless the AAP job ends as `successful`. Right after the launch it prints the job ID and the link to its output to the log and as a notice, and returns them as the `aap_job_id` and `aap_job_url` outputs; with `aap_job_output: true` it also prints the job's output to the log while the job runs. curl reads the AAP credentials as a config from a pipe, so they never appear in process arguments on the runner host.
 
 Other behaviour:
 
 - The image is labelled with `org.opencontainers.image.source` (the calling repository) and `org.opencontainers.image.revision` (the commit).
-- `push: false` (the default) only builds; `push` and `deploy` are skipped. The caller decides when to push, for example `push: ${{ github.event_name == 'push' }}`.
+- `push: false` (the default) only builds; `push` and `deploy` are skipped. The caller decides when to push, for example `push: ${{ github.event_name == 'push' }}`. Do not write `github.event_name != 'pull_request'`: a merge queue run (`merge_group`) would then push and attest an image of a commit that is not on the branch yet.
 - The pushed reference is `<registry>/<namespace>/<image>:<tag>` for every tag in `tags`. Without `tags`, the branch or tag name of the run is the tag. A branch whose name looks like a release or moving tag (`latest`, `stable`, or starting with a digit or `v` and a digit, e.g. `v2.0.0`) is refused: set `tags` explicitly to push such a branch. Every tag must be a valid image tag (`[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}`), so a branch like `feature/x` needs explicit `tags`.
 - A build that pushes uses `--no-cache`, so it cannot reuse layers that another job on a shared docker daemon put in the build cache. `push: false` builds keep the cache.
 - A repository with several images calls the workflow once per image, for example from a matrix.
@@ -171,13 +171,14 @@ Build secrets and base images:
   ```
 
   Base images from a private registry need a `registries` entry with credentials in the same file.
+- A base image from a private repository of `registry` (e.g. `FROM quay.vbc.ac.at/it/nginx@sha256:...`) needs `pull_registry_username` and the `pull_registry_password` secret: a robot account with **read** access only, never the push account. `build` logs in with it into a docker config of its own under `$RUNNER_TEMP` (the runner's `~/.docker` stays untouched), uses it for `docker build --pull` and for reading the base image's layers in the image scan, and removes it at the end of the job. It is the only registry credential of `build`; the Dockerfile cannot read it, but a build that runs the calling repository's code on the same daemon could pull what this account can read, so grant it only the base image repositories.
 
 Secret scan (`secret_scan`, on by default):
 
 - `build` scans for leaked secrets with [betterleaks](https://github.com/betterleaks/betterleaks) (`1.10.1`, downloaded from its GitHub release and checked against pinned SHA-256 checksums from the release's `checksums.txt`, whose Sigstore signature by the betterleaks release workflow was verified when they were pinned). A finding fails `build`, so nothing is uploaded, pushed, signed or deployed. Every scan uses `--redact` and no live validation of found tokens; the job summary lists the rule, file, line and commit of each finding, never the value.
-- Source: before the build, so before any build secret is written (build secret files live under `$RUNNER_TEMP`, outside the checkout). It scans the commits that the build adds: on `pull_request` the commits of the pull request (the second parent of the merge commit, excluding the base branch), on a branch `push` the pushed commits. For this, `build` fetches only those commits plus one (`fetch-depth`) instead of the default single commit; on `pull_request` this includes the base commit, the first parent of the merge commit. Other builds (tags, `workflow_dispatch`, `schedule`, `pull_request_target`, or any run with `ref`) scan the files of the checked-out commit instead. The full history is not scanned: it is slow and would fail every build for a secret that was already removed and rotated. Merge commits are not scanned on their own (the commits they merge are).
-- Image: after the build, the image is exported as an OCI archive (also with `push: false`, so pull requests scan the same bytes a push would upload). The layers the build adds are scanned as tarballs, without unpacking them on the runner, so files that a later layer deletes are still found (they are still in the pushed image). The layers of the base image are left out, so that example credentials in third-party base images (documentation, test suites) do not fail the build: `build` records the images BuildKit pulled in its provenance (`docker build --metadata-file`), reads their layer digests (`rootfs.diff_ids`) with `skopeo inspect`, and skips the longest run of leading layers of the built image that equals all layers of one of them. A layer the build creates (`RUN`, `COPY`, also `COPY --from` a builder stage or a final stage `FROM` a builder stage) is therefore only skipped when it is byte-identical to a layer of a pulled image. The job summary names the base image and the number of layers left out, and report paths keep the layer's position in the image (`layer-3.tar.gz!...`). With `image_scan_base_layers: true` every layer is scanned. When the base image cannot be determined (a docker CLI without buildx, no provenance, or skopeo cannot read the image from its registry), every layer is scanned and the job shows a notice or warning. The image config (environment variables, labels, build history) and, with `sbom: true`, the SBOM are scanned too. The rules `generic-api-key`, `generic-password` and `generic-username` are left out of the image scan: they report example and test passwords in almost every base image and installed package (e.g. `etc/debconf.conf`, `etc/ssl/openssl.cnf`, documentation and test suites). All rules for specific token formats remain.
-- False positives: add a `.betterleaks.toml` (or `.gitleaks.toml`) to the root of the calling repository; both scans use it. On `pull_request`, the scans read `.betterleaks.toml`, `.gitleaks.toml` and `.betterleaksignore` (or `.gitleaksignore`) from the base commit of the pull request, not from the pull request itself, so a pull request cannot allowlist its own leak: an allowlist change takes effect for pull requests once it is merged. Other runs (pushes, tags, `workflow_dispatch`, `ref`) read them from the commit they build. The first pull request that adds `.betterleaks.toml` therefore fails its own scan by design: a maintainer merges it, and later pull requests use it. Start it with `useDefault`, or it replaces all built-in rules, and add `[[allowlists]]`, which are added to the built-in ones (a top-level `filter` or `prefilter` would replace the built-in one instead):
+- Source: before the build, so before any build secret is written (build secret files live under `$RUNNER_TEMP`, outside the checkout). It scans the commits that the build adds: on `pull_request` the commits of the pull request (the second parent of the merge commit, excluding the base branch), on a branch `push` the pushed commits. On `merge_group`, it scans the files of the merge group's commit and fetches the full history, so that the allowlists can come from the base commit of the group. For this, `build` fetches only those commits plus one (`fetch-depth`) instead of the default single commit; on `pull_request` this includes the base commit, the first parent of the merge commit. Other builds (tags, `workflow_dispatch`, `schedule`, `pull_request_target`, or any run with `ref`) scan the files of the checked-out commit instead. The full history is not scanned: it is slow and would fail every build for a secret that was already removed and rotated. Merge commits are not scanned on their own (the commits they merge are).
+- Image: after the build, the image is exported as an OCI archive (also with `push: false`, so pull requests scan the same bytes a push would upload). The layers the build adds are scanned as tarballs, without unpacking them on the runner, so files that a later layer deletes are still found (they are still in the pushed image). The layers of the base image are left out, so that example credentials in third-party base images (documentation, test suites) do not fail the build: `build` records the images BuildKit pulled in its provenance (`docker build --metadata-file`), reads their layer digests (`rootfs.diff_ids`) with `skopeo inspect`, and skips the longest run of leading layers of the built image that equals all layers of one of them. A layer the build creates (`RUN`, `COPY`, also `COPY --from` a builder stage or a final stage `FROM` a builder stage) is therefore only skipped when it is byte-identical to a layer of a pulled image. The job summary names the base image and the number of layers left out, and report paths keep the layer's position in the image (`layer-3.tar.gz!...`). With `image_scan_base_layers: true` every layer is scanned. When the base image cannot be determined (a docker CLI without buildx, no provenance, or skopeo cannot read the image from its registry), every layer is scanned and the job shows a notice or warning. The image config (environment variables, labels, build history) and, with `sbom: true`, the SBOM are scanned too. The rules `generic-api-key`, `generic-password`, `generic-username` and `generic-credential-uri` are left out of the image scan: they report example and test passwords and `user:password@host` URLs in almost every base image and installed package (e.g. `etc/debconf.conf`, `etc/ssl/openssl.cnf`, documentation, test suites, vendored libraries). All rules for specific token formats remain. The image scan also allowlists files that packages install in every image, in addition to the repository's allowlists: `usr/share/{doc,man,info,licenses}/`, any `doc/` or `docs/` directory below `usr/` (e.g. of R, Lua or Python packages), the `file` magic database `usr/share/misc/magic.mgc` and the `etc/ssl/private/ssl-cert-snakeoil.key` that the `ssl-cert` package generates at install. Anything else in the image, e.g. a key in `etc/`, `opt/` or a cache in `root/`, is still reported.
+- False positives: add a `.betterleaks.toml` (or `.gitleaks.toml`) to the root of the calling repository; both scans use it. On `pull_request` and `merge_group`, the scans read `.betterleaks.toml`, `.gitleaks.toml` and `.betterleaksignore` (or `.gitleaksignore`) from the base commit of the pull request or merge group, not from the pull request itself, so a pull request cannot allowlist its own leak: an allowlist change takes effect for pull requests once it is merged. Other runs (pushes, tags, `workflow_dispatch`, `ref`) read them from the commit they build. The first pull request that adds `.betterleaks.toml` therefore does not get its allowlist: open it on its own, before the pull request that adds or changes the image workflow, have it reviewed and merged, and update the workflow pull request afterwards (its scan then reads the allowlist from the new base). Start it with `useDefault`, or it replaces all built-in rules, and add `[[allowlists]]`, which are added to the built-in ones (a top-level `filter` or `prefilter` would replace the built-in one instead):
 
   ```toml
   [extend]
@@ -259,7 +260,7 @@ Requirements:
 - `platform` needs `docker` (with BuildKit) and `skopeo`; `push_runner` needs `skopeo`, `curl` and `jq`. skopeo must support `--digestfile`, `--preserve-digests` and the `docker-daemon:` transport by image ID (tested with 1.25.2). `quay.vbc.ac.at` and `tower.vbc.ac.at` need a self-hosted runner.
 - Point `push_runner` at runners you trust with the registry and AAP credentials, ideally dedicated and ephemeral ones that do not run builds: a runner that also builds images or runs tests can be tampered with by code from any branch.
 - With `sbom: true`, `platform` also needs `curl`, `tar`, `sha256sum` and `jq`, and must reach `github.com` to download syft.
-- With `secret_scan: true` (the default), `platform` needs `git` (so that `actions/checkout` creates a repository, not a plain download), `curl`, `tar`, `sha256sum` and `jq`, and must reach `github.com` to download betterleaks. To leave the base image's layers out of the image scan, `docker` needs buildx (`docker build --metadata-file`), and skopeo must reach the base image's registry with the credentials docker uses (`~/.docker/config.json`); otherwise every layer is scanned.
+- With `secret_scan: true` (the default), `platform` needs `git` (so that `actions/checkout` creates a repository, not a plain download), `curl`, `tar`, `sha256sum` and `jq`, and must reach `github.com` to download betterleaks. To leave the base image's layers out of the image scan, `docker` needs buildx (`docker build --metadata-file`), and skopeo must reach the base image's registry (anonymously, or with `pull_registry_username` for `registry`); otherwise every layer is scanned.
 
 Minimum caller permissions:
 
@@ -278,6 +279,7 @@ Inputs:
 - `namespace` (string, default: `it`): organization in the registry
 - `registry` (string, default: `quay.vbc.ac.at`)
 - `registry_username` (string, default: `''`): robot account with write access to the namespace; required when `push: true`
+- `pull_registry_username` (string, default: `''`): read-only robot account on `registry` that `build` uses to pull private base images, with the `pull_registry_password` secret
 - `ref` (string, default: ref of the run): branch, tag or commit of the calling repository to build, e.g. an existing git tag chosen in a `workflow_dispatch` run. With `ref` set, `push: true` requires explicit `tags`, because the run's ref name would label a different commit
 - `context` (string, default: `.`): build context, relative to the repository root
 - `dockerfile` (string, default: `Dockerfile`): relative to the repository root
@@ -305,6 +307,7 @@ Secrets:
 
 - `build_secrets` (optional): newline-separated `ID=VALUE` BuildKit secrets for `docker build --secret`
 - `registry_password` (optional): required when `push: true`; prefer an environment secret `REGISTRY_PASSWORD` in `push_environment`
+- `pull_registry_password` (optional): password of `pull_registry_username`; required when it is set. `build` runs in no environment, so pass a repository or organization secret
 - `aap_username`, `aap_password` (optional): required when `aap_job_template` is set; prefer environment secrets `AAP_USERNAME` and `AAP_PASSWORD` in `deploy_environment`
 - `cosign_private_key`, `cosign_password` (optional): encrypted cosign private key and its password; the key is required when `sign: true`; prefer environment secrets `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` in `push_environment`
 
@@ -323,6 +326,7 @@ name: image
 
 on:
     pull_request:
+    merge_group:
     push:
         branches: [main]
         tags: ['v*']
@@ -344,12 +348,15 @@ jobs:
             cosign_password: ${{ secrets.COSIGN_PASSWORD }}
             aap_username: ${{ secrets.AAP_USERNAME }}
             aap_password: ${{ secrets.AAP_PASSWORD }}
+            # Read-only robot account for a private base image on the registry.
+            pull_registry_password: ${{ secrets.QUAY_PULL_PASSWORD }}
             # Read in the Dockerfile with RUN --mount=type=secret,id=pip_token
             build_secrets: |
                 pip_token=${{ secrets.PIP_TOKEN }}
         with:
             image: netbox
             registry_username: it+github_pusher
+            pull_registry_username: it+github_puller
             build_args: |
                 NETBOX_VERSION=v4.6.10-5.0.2
             push: ${{ github.event_name == 'push' }}
@@ -365,7 +372,7 @@ jobs:
             aap_launch: '{"job_tags": "reload"}'
 ```
 
-The self-test builds `tests/container_image` without pushing: it passes a build secret that the fixture Dockerfile checks, generates an SBOM and runs both secret scans, which must pass. The `secret-scan-logic` job runs `tests/secret_scan/test_secret_scan.sh`, which extracts the secret scan steps from the workflow and runs them like the runner: the source scan of pull requests, pushes and file scans against temporary git repositories with fake leaks (including a pull request that allowlists its own leak, which must still fail), and the image scan of `tests/container_image` (must pass) and `tests/container_image_leak` (must fail), which writes a fake 1Password service account token, generated at build time so no token is committed, into the image. For the base layers, it pushes `tests/container_image_base`, a base image with such a token in its docs, to a local registry and builds the targets of `tests/container_image_on_base` on it: the base image's token passes by default and fails with `image_scan_base_layers`, the same token added with `COPY` from the build context or from a builder stage, or in a final stage `FROM` a builder stage, fails, and a missing or unreadable base image scans every layer. It also checks that no token value appears in the logs, summaries or reports.
+The self-test builds `tests/container_image` without pushing: it passes a build secret that the fixture Dockerfile checks, generates an SBOM and runs both secret scans, which must pass. The `secret-scan-logic` job runs `tests/secret_scan/test_secret_scan.sh`, which extracts the secret scan steps from the workflow and runs them like the runner: the source scan of pull requests, pushes and file scans against temporary git repositories with fake leaks (including a pull request that allowlists its own leak, which must still fail, also in a merge group), and the image scan of `tests/container_image` (must pass), `tests/container_image_docs` (example tokens in documentation, man pages and the snakeoil key, and a `user:password@host` URL, which must pass, also next to a repository config with the old `[allowlist]` table) and `tests/container_image_leak` (must fail), which writes a fake 1Password service account token, generated at build time so no token is committed, into the image. For the base layers, it pushes `tests/container_image_base`, a base image with such a token in its config, to a local registry and builds the targets of `tests/container_image_on_base` on it: the base image's token passes by default and fails with `image_scan_base_layers`, the same token added with `COPY` from the build context or from a builder stage, or in a final stage `FROM` a builder stage, fails, and a missing or unreadable base image scans every layer. It also checks that no token value appears in the logs, summaries or reports.
 
 ### `.github/workflows/dependabot-auto-merge.yml`
 
@@ -416,7 +423,7 @@ uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@<f
 - `@main` is not supported for callers: every merge here would run in your CI at once, without review on your side. Use the SHA rather than the tag name, so the reference fixes exactly the code you reviewed.
 - [CHANGELOG.md](CHANGELOG.md) lists the changes of each release and, for v2.0.0, the breaking changes and migration steps.
 
-Let Dependabot bump these references in your repository. With the `github-actions` ecosystem it updates `uses:` lines of reusable workflows pinned by SHA, including the version comment, and opens a pull request for each new release, so you adopt it through a review. The cooldown waits a week after a release before proposing it. In `.github/dependabot.yml` of the calling repository:
+Let Dependabot bump these references in your repository. With the `github-actions` ecosystem it updates `uses:` lines of reusable workflows pinned by SHA, including the version comment, and opens a pull request for each new release, so you adopt it through a review. The cooldown waits a week after a release of a third-party action before proposing it; releases of this repository are excluded from it and grouped, so they arrive the day after they are tagged in one pull request. In `.github/dependabot.yml` of the calling repository:
 
 ```yaml
 version: 2
@@ -424,10 +431,18 @@ updates:
     - package-ecosystem: github-actions
       directory: /
       schedule:
-          interval: weekly
+          interval: daily
       cooldown:
           default-days: 7
+          exclude:
+              - vbc-it/github-action-workflows*
+      groups:
+          shared-workflows:
+              patterns:
+                  - vbc-it/github-action-workflows*
 ```
+
+Why a SHA and not a moving tag such as `v2`: the shared workflows receive the caller's secrets (registry, cosign, AAP). Whoever can move a tag would change what runs with them in every calling repository at once, without a commit there. With SHA pins, each repository's history records which release it ran, a release that breaks a build stops at that repository's required checks, and undoing it is a revert. To adopt releases without a person in the loop, let `dependabot-auto-merge` merge the patch and minor bumps once the required checks pass; a branch ruleset that requires the build check (e.g. `image / build`) must be in place first, or auto-merge has nothing to wait for.
 
 Call the `ansible-collection` workflow from your repository workflow:
 

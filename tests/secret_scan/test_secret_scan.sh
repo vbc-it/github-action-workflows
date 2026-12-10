@@ -4,9 +4,11 @@
 # scan, image scan) are extracted from the workflow and run like the runner does:
 #   - source scan of pull requests and pushes against temporary git repositories
 #     with a fake leak, including a pull request that tries to allowlist its own
-#     leak (config, ignore file and an inline allow comment);
+#     leak (config, ignore file and an inline allow comment), also in a merge group;
 #   - image scan of the clean fixture tests/container_image and the leaking
-#     fixture tests/container_image_leak, built with docker and exported with skopeo;
+#     fixture tests/container_image_leak, built with docker and exported with skopeo,
+#     and of tests/container_image_docs, whose example tokens the built-in allowlist
+#     covers (also next to a repository config with the old [allowlist] table);
 #   - image scan of the targets of tests/container_image_on_base, built on
 #     tests/container_image_base (a base image with a fake token) pushed to a local
 #     registry (registry:3.0.0): the base image's layers are left out unless
@@ -201,15 +203,21 @@ checkout() {
   depth=$(sed -n 's/^fetch-depth=//p' "$work/runs/scope-$name-$(basename "$ws")/output")
   scope=$(sed -n 's/^scope=//p' "$work/runs/scope-$name-$(basename "$ws")/output")
   git init -q "$ws"
-  git -C "$ws" fetch -q --no-tags --depth="$depth" "file://$work/$name/origin" "+${ref}:refs/remotes/checkout"
+  local depth_argument=(--depth="$depth")
+  # actions/checkout fetches the whole history for a fetch depth of 0.
+  if [[ "$depth" == 0 ]]; then
+    depth_argument=()
+  fi
+  git -C "$ws" fetch -q --no-tags "${depth_argument[@]}" "file://$work/$name/origin" "+${ref}:refs/remotes/checkout"
   git -C "$ws" checkout -q --detach refs/remotes/checkout
 }
 
-# Runs scan-config and source-scan in a checkout: source_scan <run name> <workspace> <event name>
+# Runs scan-config and source-scan in a checkout: source_scan <run name> <workspace> <event name> [VAR=value...]
 source_scan() {
   local name=$1 ws=$2 event=$3 scan_dir="$work/scan-$1"
+  shift 3
   mkdir -p "$scan_dir"
-  run_step scan-config "$ws" "$name-config" SCAN_DIR="$scan_dir" GITHUB_EVENT_NAME="$event" BUILD_REF=
+  run_step scan-config "$ws" "$name-config" SCAN_DIR="$scan_dir" GITHUB_EVENT_NAME="$event" BUILD_REF= "$@"
   if [[ "$rc" -ne 0 ]]; then
     fail "$name: scan-config failed"
     sed 's/^/     /' "$work/runs/$name-config/log"
@@ -255,6 +263,26 @@ checkout plain "$work/plain/dispatch" workflow_dispatch '{}' refs/heads/main
 source_scan dispatch-leak "$work/plain/dispatch" workflow_dispatch
 expect dispatch-leak 1 1password-service-account-token
 check_redacted dispatch-leak "$work/scan-dispatch-leak"
+
+# 4b. A merge group reads the allowlists from its base commit, like a pull request:
+#     the pull request's own allowlist is ignored, the base branch's applies.
+for name in selfallow baseallow; do
+  base_sha=$(git -C "$work/$name/origin" rev-parse 'refs/pull/1/merge^1')
+  head_sha=$(git -C "$work/$name/origin" rev-parse refs/pull/1/merge)
+  event_json="{\"merge_group\":{\"base_sha\":\"${base_sha}\",\"head_sha\":\"${head_sha}\"}}"
+  checkout "$name" "$work/$name/queue" merge_group "$event_json" refs/pull/1/merge
+  [[ "$scope" == tree ]] || fail "$name merge_group: scope ${scope}, expected tree"
+  source_scan "queue-$name" "$work/$name/queue" merge_group GITHUB_EVENT_PATH="$work/$name/event-queue.json"
+  if [[ "$name" == selfallow ]]; then
+    expect queue-selfallow 1 1password-service-account-token
+    check_redacted queue-selfallow "$work/scan-queue-selfallow"
+  else
+    expect queue-baseallow 0 ""
+  fi
+done
+grep -qF "base commit ${base_sha:0:12} of the merge group" "$work/runs/queue-baseallow-config/summary" \
+  && pass "queue-baseallow: the allowlist comes from the base commit of the merge group" \
+  || fail "queue-baseallow: the summary does not name the base commit of the merge group"
 
 # 5. Image scan of the fixtures.
 printf 'fixture-value' > "$work/fixture_secret"
@@ -309,6 +337,28 @@ check_redacted image-leak "$work/scan-pr-self-allowlist"
 image_scan image-base-allowlist leak "$work/scan-pr-base-allowlist" "$work/baseallow/pr"
 expect image-base-allowlist 0 ""
 
+# The built-in allowlist: tokens in documentation, man pages and the snakeoil key, and a
+# user:password@host URL pass without a repository allowlist and with one that still uses
+# the old [allowlist] table, which cannot be combined with [[allowlists]] in one file.
+docker build --load --quiet --metadata-file "$work/meta-docs.json" --iidfile "$work/iid-docs" \
+  tests/container_image_docs > /dev/null
+images+=("$(cat "$work/iid-docs")")
+while read -r line; do
+  tokens+=("${line#*=}")
+done < <(docker run --rm "$(cat "$work/iid-docs")" cat /usr/share/doc/example/README /usr/share/man/man1/example.1 \
+  /usr/local/lib/example/1.0/doc/README.md /etc/ssl/private/ssl-cert-snakeoil.key)
+mkdir -p "$work/archive-docs"
+skopeo copy --quiet "docker-daemon:$(cat "$work/iid-docs")" "oci-archive:$work/archive-docs/image.tar"
+image_scan image-docs docs "$work/scan-push-leak" "$work/plain/push"
+expect image-docs 0 ""
+mkdir -p "$work/scan-legacy/config"
+printf '[extend]\nuseDefault = true\n\n[allowlist]\npaths = ['"'''"'(?:^|/)nothing$'"'''"']\n' \
+  > "$work/scan-legacy/config/config.toml"
+image_scan image-docs-legacy-config docs "$work/scan-legacy" "$work/plain/push"
+expect image-docs-legacy-config 0 ""
+image_scan image-leak-legacy-config leak "$work/scan-legacy" "$work/plain/push"
+expect image-leak-legacy-config 1 1password-service-account-token
+
 docker build --load --quiet --metadata-file "$work/meta-duplicate.json" --iidfile "$work/iid-duplicate" \
   tests/container_image_duplicate_layer > /dev/null
 images+=("$(cat "$work/iid-duplicate")")
@@ -340,7 +390,7 @@ images+=("$base_tag")
 docker push --quiet "$base_tag" > /dev/null
 base_digest=$(HOME="$skopeo_home" CONTAINERS_REGISTRIES_CONF="$registries_conf" skopeo inspect --raw "docker://$base_tag" | sha256sum | cut -c1-64)
 base="127.0.0.1:${port}/base@sha256:${base_digest}"
-base_token=$(docker run --rm "$base_tag" cat /usr/share/doc/example-app/example.env | sed -n 's/^OP_SERVICE_ACCOUNT_TOKEN=//p')
+base_token=$(docker run --rm "$base_tag" cat /etc/example-app/example.env | sed -n 's/^OP_SERVICE_ACCOUNT_TOKEN=//p')
 tokens+=("$base_token")
 
 # The copy-context target copies the base image's own token from the build context.
@@ -366,7 +416,7 @@ check_redacted image-base-default "$work/scan-push-leak"
 
 image_scan image-base-layers on-base-clean "$work/scan-push-leak" "$work" SCAN_BASE_LAYERS=true
 expect image-base-layers 1 1password-service-account-token
-grep -q 'layer-[0-9]*\.tar\.gz!usr/share/doc/example-app/example\.env' "$work/runs/image-base-layers/summary" \
+grep -q 'layer-[0-9]*\.tar\.gz!etc/example-app/example\.env' "$work/runs/image-base-layers/summary" \
   && pass "image-base-layers: summary names the base image's file" || fail "image-base-layers: summary lacks the base image's file"
 check_redacted image-base-layers "$work/scan-push-leak"
 
