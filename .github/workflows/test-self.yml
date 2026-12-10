@@ -202,3 +202,15 @@ jobs:
     secrets:
       # Checked by the fixture Dockerfile; not a real secret.
       build_secrets: fixture_secret=fixture-value
+
+  # Checks that the workflow is valid for callers. Its job runs only on Dependabot's pull
+  # requests; update_types matches no update, so even then it only reads the update type.
+  dependabot-auto-merge:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/dependabot-auto-merge.yml
+    with:
+      platform: ubuntu-latest
+      update_types: none

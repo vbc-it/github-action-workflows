@@ -19,6 +19,8 @@ commit shown on the release page), not the SHA of `main` before the release comm
 
 ### Added
 
+- `dependabot-auto-merge`: new reusable workflow that turns on auto-merge (or merge queue
+  entry) for Dependabot pull requests of the listed update types, patch and minor by default.
 - `container-image`: `target` input (default `''`) to build one stage of a multi-stage
   Dockerfile, like `docker build --target`.
 

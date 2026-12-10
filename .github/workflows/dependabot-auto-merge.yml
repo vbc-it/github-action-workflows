@@ -1,0 +1,65 @@
+---
+name: dependabot-auto-merge  # zizmor: ignore[excessive-permissions] the job declares its own
+on:
+  workflow_call:
+    inputs:
+      update_types:
+        description: >-
+          Comma-separated Dependabot update types that get auto-merge:
+          version-update:semver-patch, version-update:semver-minor,
+          version-update:semver-major. Any other type is left to a person.
+        required: false
+        default: 'version-update:semver-patch,version-update:semver-minor'
+        type: string
+      merge_method:
+        description: 'squash, merge or rebase; ignored when the base branch uses a merge queue'
+        required: false
+        default: 'squash'
+        type: string
+      platform:
+        description: 'Runner to run on; it needs gh'
+        required: false
+        default: 'self-hosted'
+        type: string
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    # Only pull requests Dependabot opened from this repository. The pull request's author,
+    # unlike github.actor, does not change when a person re-runs the workflow.
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ inputs.platform }}
+    timeout-minutes: 10
+    permissions:
+      # gh pr merge --auto: enable auto-merge, or add the pull request to the merge queue.
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Read the update type
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      # Auto-merge only waits for the base branch's rules: required checks, reviews and the
+      # merge queue still apply, so with a required review a person approves first.
+      - name: Enable auto-merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          UPDATE_TYPES: ${{ inputs.update_types }}
+          MERGE_METHOD: ${{ inputs.merge_method }}
+        run: |
+          case "$MERGE_METHOD" in
+            squash|merge|rebase) ;;
+            *) echo "::error::merge_method must be squash, merge or rebase, not '$MERGE_METHOD'"; exit 1 ;;
+          esac
+          if [ -z "$UPDATE_TYPE" ] || [[ ",${UPDATE_TYPES// /}," != *",$UPDATE_TYPE,"* ]]; then
+            echo "::notice::Update type '${UPDATE_TYPE:-unknown}' is not in update_types; left for review."
+            exit 0
+          fi
+          gh pr merge --auto "--$MERGE_METHOD" "$PR_URL"
+          echo "::notice::Auto-merge enabled for this $UPDATE_TYPE."
