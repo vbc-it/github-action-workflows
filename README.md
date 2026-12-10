@@ -367,6 +367,43 @@ jobs:
 
 The self-test builds `tests/container_image` without pushing: it passes a build secret that the fixture Dockerfile checks, generates an SBOM and runs both secret scans, which must pass. The `secret-scan-logic` job runs `tests/secret_scan/test_secret_scan.sh`, which extracts the secret scan steps from the workflow and runs them like the runner: the source scan of pull requests, pushes and file scans against temporary git repositories with fake leaks (including a pull request that allowlists its own leak, which must still fail), and the image scan of `tests/container_image` (must pass) and `tests/container_image_leak` (must fail), which writes a fake 1Password service account token, generated at build time so no token is committed, into the image. For the base layers, it pushes `tests/container_image_base`, a base image with such a token in its docs, to a local registry and builds the targets of `tests/container_image_on_base` on it: the base image's token passes by default and fails with `image_scan_base_layers`, the same token added with `COPY` from the build context or from a builder stage, or in a final stage `FROM` a builder stage, fails, and a missing or unreadable base image scans every layer. It also checks that no token value appears in the logs, summaries or reports.
 
+### `.github/workflows/dependabot-auto-merge.yml`
+
+Turns on auto-merge for the pull requests Dependabot opens, for the update types the caller
+lists (default: patch and minor versions). Other updates, such as a new major version, are
+left to a person.
+
+- Auto-merge merges only once the base branch's rules are met: required checks, required
+  reviews and, when the branch has one, the merge queue, which then takes the pull request
+  when it is ready. With a required review, a person still approves each Dependabot pull
+  request; the workflow does not approve.
+- The job runs only for pull requests whose author is `dependabot[bot]` and whose head is in
+  the calling repository. Other pull requests skip it.
+- The calling repository needs "Allow auto-merge" in its settings. The runner (`platform`,
+  default `self-hosted`) needs `gh`.
+- `dependabot/fetch-metadata` reads the update type. A grouped update has the type of its
+  largest change.
+
+Inputs: `update_types` (comma-separated, from `version-update:semver-patch`,
+`version-update:semver-minor`, `version-update:semver-major`), `merge_method` (`squash`,
+`merge` or `rebase`; a merge queue's own method wins) and `platform`.
+
+```yaml
+name: dependabot
+
+on:
+    pull_request:
+
+permissions: {}
+
+jobs:
+    auto-merge:
+        permissions:
+            contents: write
+            pull-requests: write
+        uses: vbc-it/github-action-workflows/.github/workflows/dependabot-auto-merge.yml@<full-sha> # vX.Y.Z
+```
+
 ## How to use
 
 Pin a release by the full commit SHA of its tag, with the version as a comment:
