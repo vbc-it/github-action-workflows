@@ -3,7 +3,11 @@ name: test-self
 on:
   workflow_dispatch:
   push:
+    # The merge queue's temporary branches are tested by their merge_group run.
+    branches-ignore: ['gh-readonly-queue/**']
   pull_request:
+  # main uses a merge queue; its required checks come from this run.
+  merge_group:
 
 permissions:
   contents: read
