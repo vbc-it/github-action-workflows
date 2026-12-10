@@ -319,7 +319,7 @@ Outputs:
 - `aap_job_url`: `<aap_url>/execution/jobs/playbook/<id>/output`; empty when no job was launched
 - `secret_scan_rules`: space-separated betterleaks rule IDs that the secret scan found (set even though `build` fails); empty when it found nothing
 
-Example (see "How to use" for `<full-sha>`):
+Example (see "How to use" for pinning):
 
 ```yaml
 name: image
@@ -337,7 +337,7 @@ jobs:
             contents: read
             id-token: write       # provenance
             attestations: write   # provenance
-        uses: vbc-it/github-action-workflows/.github/workflows/container-image.yml@<full-sha> # v2.2.0
+        uses: vbc-it/github-action-workflows/.github/workflows/container-image.yml@v2.2.0
         # REGISTRY_PASSWORD, COSIGN_PRIVATE_KEY and COSIGN_PASSWORD are
         # environment secrets of the protected environment "registry",
         # AAP_USERNAME and AAP_PASSWORD of "aap"; they take precedence over
@@ -408,22 +408,22 @@ jobs:
         permissions:
             contents: write
             pull-requests: write
-        uses: vbc-it/github-action-workflows/.github/workflows/dependabot-auto-merge.yml@<full-sha> # v2.2.0
+        uses: vbc-it/github-action-workflows/.github/workflows/dependabot-auto-merge.yml@v2.2.0
 ```
 
 ## How to use
 
-Pin a release by the full commit SHA of its tag, with the version as a comment:
+Pin a release by its `v*` tag:
 
 ```yaml
-uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@<full-sha> # v2.2.0
+uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@v2.2.0
 ```
 
-- In the examples, replace `<full-sha>` with the commit the `v2.2.0` tag points to: run `git rev-parse v2.2.0^{commit}` in a clone of this repository, or copy the commit from the release page. It is only known once the tag exists, so the examples use a placeholder.
-- `@main` is not supported for callers: every merge here would run in your CI at once, without review on your side. Use the SHA rather than the tag name, so the reference fixes exactly the code you reviewed.
+- Release tags are immutable: a tag ruleset blocks moving and deleting `v*` tags, with no bypass, and releases are immutable. `@v2.2.0` therefore always runs the same commit, which is why a tag pin is safe even though the shared workflows receive the caller's secrets (registry, cosign, AAP).
+- Pin the full version (`@v2.2.0`). There are no moving tags such as `v2`, and `@main` is not supported for callers: every merge here would run in your CI at once, without review on your side.
 - [CHANGELOG.md](CHANGELOG.md) lists the changes of each release and, for v2.0.0, the breaking changes and migration steps.
 
-Let Dependabot bump these references in your repository. With the `github-actions` ecosystem it updates `uses:` lines of reusable workflows pinned by SHA, including the version comment, and opens a pull request for each new release, so you adopt it through a review. The cooldown waits a week after a release of a third-party action before proposing it; releases of this repository are excluded from it and grouped, so they arrive the day after they are tagged in one pull request. In `.github/dependabot.yml` of the calling repository:
+Let Dependabot bump these references in your repository. With the `github-actions` ecosystem it updates the tag in `uses:` lines of reusable workflows and opens a pull request for each new release, so you adopt it through a review. The cooldown waits a week after a release of a third-party action before proposing it; releases of this repository are excluded from it and grouped, so they arrive the day after they are tagged in one pull request. In `.github/dependabot.yml` of the calling repository:
 
 ```yaml
 version: 2
@@ -442,7 +442,7 @@ updates:
                   - vbc-it/github-action-workflows*
 ```
 
-Why a SHA and not a moving tag such as `v2`: the shared workflows receive the caller's secrets (registry, cosign, AAP). Whoever can move a tag would change what runs with them in every calling repository at once, without a commit there. With SHA pins, each repository's history records which release it ran, a release that breaks a build stops at that repository's required checks, and undoing it is a revert. To adopt releases without a person in the loop, let `dependabot-auto-merge` merge the patch and minor bumps once the required checks pass; a branch ruleset that requires the build check (e.g. `image / build`) must be in place first, or auto-merge has nothing to wait for.
+This is how releases roll out: a person tags a release here once CI on `main` is green, Dependabot proposes the new tag in every calling repository the next day, and each repository adopts it through its own pull request. Its history records which release it ran, a release that breaks a build stops at that repository's required checks, and undoing it is a revert. To adopt releases without a person in the loop, let `dependabot-auto-merge` merge the patch and minor bumps once the required checks pass; a branch ruleset that requires the build check (e.g. `image / build`) must be in place first, or auto-merge has nothing to wait for. Major releases always wait for a person, because they can require changes in the caller.
 
 Call the `ansible-collection` workflow from your repository workflow:
 
@@ -470,7 +470,7 @@ jobs:
             contents: write
             actions: read
             pull-requests: read
-        uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@<full-sha> # v2.2.0
+        uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@v2.2.0
         secrets:
             automationhub_token: ${{ secrets.AUTOMATIONHUB_TOKEN }}
             # Optional: for onepassword lookups and private Galaxy servers in Molecule

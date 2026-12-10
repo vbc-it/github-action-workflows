@@ -5,17 +5,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 project uses [Semantic Versioning](https://semver.org/). Pull requests and issues are
 referenced as `#N` in this repository.
 
-Callers pin a release by the full commit SHA of its tag, with the version as a comment:
+Callers pin a release by its `v*` tag; release tags are immutable, and Dependabot
+proposes new releases:
 
 ```yaml
-uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@<full-sha> # v2.2.0
+uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@v2.2.0
 ```
 
-`<full-sha>` is the commit the tag points to (`git rev-parse v2.2.0^{commit}`, or the
-commit shown on the release page), not the SHA of `main` before the release commit.
 `@main` is not supported for callers.
 
 ## [Unreleased]
+
+### Changed
+
+- README: callers pin a release by its immutable `v*` tag (`@v2.2.0`) instead of the
+  commit SHA of the tag, and Dependabot rolls out new releases. Existing SHA pins keep
+  working and Dependabot keeps bumping them as SHAs; change a pin to `@vX.Y.Z` once by
+  hand to switch to the tag form.
 
 ## [v2.2.0] - 2026-12-10
 
@@ -95,7 +101,7 @@ First release since v1.1.0. It hardens `ansible-collection` (#12, #13, #19, #20,
 
 ### Breaking changes and migration
 
-Pin the release by SHA first (see above), then work through the list for each workflow
+Pin the release first (see above), then work through the list for each workflow
 you call.
 
 #### `ansible-collection`
