@@ -8,14 +8,22 @@ referenced as `#N` in this repository.
 Callers pin a release by the full commit SHA of its tag, with the version as a comment:
 
 ```yaml
-uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@<full-sha> # v2.1.0
+uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@<full-sha> # v2.2.0
 ```
 
-`<full-sha>` is the commit the tag points to (`git rev-parse v2.1.0^{commit}`, or the
+`<full-sha>` is the commit the tag points to (`git rev-parse v2.2.0^{commit}`, or the
 commit shown on the release page), not the SHA of `main` before the release commit.
 `@main` is not supported for callers.
 
 ## [Unreleased]
+
+## [v2.2.0] - 2026-12-10
+
+Fixes for rolling `container-image` out to the image repositories: the image scan stops
+reporting files every image ships, private base images can be pulled with a read-only
+account, and allowlists are taken from the base commit in the merge queue too (#73). New
+reusable workflow `dependabot-auto-merge` (#72). No migration: callers only move their pin;
+`pull_registry_username` is optional.
 
 ### Added
 
@@ -37,6 +45,8 @@ commit shown on the release page), not the SHA of `main` before the release comm
   such entries from their `.betterleaks.toml`; its own allowlists still apply.
 - README: the caller example also runs on `merge_group` and pushes only on `push`; the
   Dependabot example checks this repository daily, without cooldown, in one group.
+- Actions updated: `actions/checkout` 7.0.1, `ansible/ansible-lint` 26.11.1,
+  `astral-sh/setup-uv` 10.4.2, `sigstore/cosign-installer` 4.1.4 (#71).
 
 ### Fixed
 
@@ -388,7 +398,8 @@ Environments need no token permission.
 - Publishing to a private Automation Hub on tag runs, with tag and `galaxy.yml` version
   validation (#10).
 
-[Unreleased]: https://github.com/vbc-it/github-action-workflows/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/vbc-it/github-action-workflows/compare/v2.2.0...HEAD
+[v2.2.0]: https://github.com/vbc-it/github-action-workflows/compare/v2.1.0...v2.2.0
 [v2.1.0]: https://github.com/vbc-it/github-action-workflows/compare/v2.0.0...v2.1.0
 [v2.0.0]: https://github.com/vbc-it/github-action-workflows/compare/v1.1.0...v2.0.0
 [v1.1.0]: https://github.com/vbc-it/github-action-workflows/compare/v1.0.0...v1.1.0
