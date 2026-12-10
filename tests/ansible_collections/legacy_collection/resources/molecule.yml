@@ -1,6 +1,9 @@
 ---
 dependency:
-  name: galaxy
+  # Pulls the platform images with retries before the podman driver's create
+  # playbook, which pulls them once. Keep the images in sync with platforms.
+  name: shell
+  command: $MOLECULE_PROJECT_DIRECTORY/../../resources/pull-images.sh quay.io/almalinuxorg/9-base quay.io/almalinuxorg/10-base
 
 driver:
   name: podman

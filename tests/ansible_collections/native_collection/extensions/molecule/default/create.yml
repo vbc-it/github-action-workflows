@@ -3,6 +3,17 @@
   hosts: localhost
   gather_facts: false
   tasks:
+    # quay.io's CDN sometimes drops a download; podman_container below pulls
+    # missing images once, so pull them here with retries first.
+    - name: Pull container images from inventory
+      containers.podman.podman_image:
+        name: "{{ item }}"
+      loop: "{{ groups['molecule'] | map('extract', hostvars, 'container_image') | unique }}"
+      register: pull_result
+      until: pull_result is succeeded
+      retries: 4
+      delay: 15
+
     - name: Create containers from inventory
       containers.podman.podman_container:
         hostname: "{{ item }}"
