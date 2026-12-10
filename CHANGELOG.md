@@ -16,20 +16,13 @@ uses: vbc-it/github-action-workflows/.github/workflows/ansible-collection.yml@v2
 
 ## [Unreleased]
 
-### Changed
-
-- README: callers pin a release by its immutable `v*` tag (`@v2.2.0`) instead of the
-  commit SHA of the tag, and Dependabot rolls out new releases. Existing SHA pins keep
-  working and Dependabot keeps bumping them as SHAs; change a pin to `@vX.Y.Z` once by
-  hand to switch to the tag form.
-
 ## [v2.2.0] - 2026-12-10
 
 Fixes for rolling `container-image` out to the image repositories: the image scan stops
 reporting files every image ships, private base images can be pulled with a read-only
 account, and allowlists are taken from the base commit in the merge queue too (#73). New
 reusable workflow `dependabot-auto-merge` (#72). No migration: callers only move their pin;
-`pull_registry_username` is optional.
+`pull_registry_username` is optional. Callers now pin by tag (`@v2.2.0`).
 
 ### Added
 
@@ -53,6 +46,10 @@ reusable workflow `dependabot-auto-merge` (#72). No migration: callers only move
   Dependabot example checks this repository daily, without cooldown, in one group.
 - Actions updated: `actions/checkout` 7.0.1, `ansible/ansible-lint` 26.11.1,
   `astral-sh/setup-uv` 10.4.2, `sigstore/cosign-installer` 4.1.4 (#71).
+- README: callers pin a release by its immutable `v*` tag (`@v2.2.0`) instead of the
+  commit SHA of the tag, and Dependabot rolls out new releases. Existing SHA pins keep
+  working and Dependabot keeps bumping them as SHAs; change a pin to `@vX.Y.Z` once by
+  hand to switch to the tag form (#77).
 
 ### Fixed
 
