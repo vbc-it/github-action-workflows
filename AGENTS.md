@@ -103,6 +103,6 @@ archon workflow get <run-id> --json   # outcome succeeded = delivered and verifi
 ## Releasing
 
 - Every PR that changes caller-visible behaviour adds its entry under `## [Unreleased]` in [CHANGELOG](CHANGELOG.md) (Keep a Changelog sections, `#N` references). Anything that makes callers change their workflow, permissions, secrets, environments or runners also goes into the release's "Breaking changes and migration" checklist and requires a major version.
-- To release, rename `[Unreleased]` to `[vX.Y.Z] - <date>`, add a new empty `[Unreleased]`, update the compare links at the bottom and the `# vX.Y.Z` examples in the README, merge that, and tag the merge commit only after CI on `main` is green.
+- To release, rename `[Unreleased]` to `[vX.Y.Z] - <date>`, add a new empty `[Unreleased]`, update the compare links at the bottom and the `@vX.Y.Z` examples in the README and the CHANGELOG header, merge that, and tag the merge commit only after CI on `main` is green.
 - `v*` tags are immutable (tag ruleset: no move or delete; immutable releases). A wrong release is fixed with a new version, never by moving a tag. Creating tags and releases is a human step; agents do not create them.
-- Callers pin `uses:` by the full commit SHA of the tag with a `# vX.Y.Z` comment (`git rev-parse vX.Y.Z^{commit}`) and update it with Dependabot; `@main` is not supported for callers.
+- Callers pin `uses:` by the immutable `v*` tag (`@vX.Y.Z`) and update it with Dependabot; there are no moving major tags, and `@main` is not supported for callers. This applies to callers only: actions used inside this repository stay pinned by SHA.
